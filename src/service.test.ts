@@ -5,7 +5,7 @@ import { LIMITS, type StoredConfig } from './config/types.js'
 import { LLMError } from './errors.js'
 import { LLM } from './service.js'
 import { CONFIG_READ_FAILED, fixedStore, type ConfigStore } from './store.js'
-import type { ChatResult, StreamEvent } from './contract.js'
+import type { ChatRequest, ChatResult, StreamEvent } from './contract.js'
 
 /** 流式累计上限；与非流式响应体上限（MAX_RESPONSE_BYTES）是两条独立的线 */
 const STREAM_MAX_BYTES = LIMITS.stream_max_bytes
@@ -68,6 +68,60 @@ describe('LLM.chat', () => {
     expect(result).toMatchObject({ text: 'hi', alias: 'chat', provider: 'p', model: 'm', finish_reason: 'stop' })
     expect(result.usage).toEqual({ input_tokens: 2, output_tokens: 1, total_tokens: 3 })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('Gemini 并行工具调用保存后可回填，HTTP 请求保留调用、结果与签名：stream=%s', async (stream) => {
+    const value = config()
+    value.providers[0]!.protocol = 'gemini'
+    value.providers[0]!.base_url = 'https://api.test/v1beta'
+    value.models[0]!.model = 'gemini-3-flash'
+    const upstream = {
+      candidates: [{ content: { role: 'model', parts: [
+        { functionCall: { name: 'lookup', args: { q: '天气' } }, thoughtSignature: 'opaque-signature' },
+        { functionCall: { name: 'get_time', args: {} } },
+      ] }, finishReason: 'STOP' }],
+    }
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(stream ? sseResponse([`data: ${JSON.stringify(upstream)}\n\n`]) : jsonResponse(upstream))
+      .mockResolvedValueOnce(jsonResponse({ candidates: [{ content: { parts: [{ text: '20 度，12:00' }] }, finishReason: 'STOP' }] }))
+    const request: ChatRequest = {
+      messages: [{ role: 'user', content: '查天气和时间' }],
+      tools: [
+        { name: 'lookup', description: '查询', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+        { name: 'get_time', description: '时间', parameters: { type: 'object' } },
+      ],
+    }
+    const llm = client(fetchMock, value)
+    let response: ChatResult | undefined
+    if (stream) {
+      for await (const event of llm.stream(request)) if (event.type === 'done') response = event.result
+    } else response = await llm.chat(request)
+    expect(response?.finish_reason).toBe('tool_calls')
+    expect(response?.tool_calls).toHaveLength(2)
+    request.messages.push(
+      { role: 'assistant', content: response!.text, tool_calls: response!.tool_calls, thought_signatures: response!.thought_signatures },
+      { role: 'tool', tool_call_id: response!.tool_calls![0]!.id, content: '{"temp":20}' },
+      { role: 'tool', tool_call_id: response!.tool_calls![1]!.id, content: '{"now":"12:00"}' },
+    )
+    // 模拟持久化后用新的服务实例接续；不依赖上一轮实例中的映射或签名缓存。
+    const restored = JSON.parse(JSON.stringify(request)) as ChatRequest
+    expect((await client(fetchMock, value).chat(restored)).text).toBe('20 度，12:00')
+    const firstBody = JSON.parse(fetchMock.mock.calls[0]![1]!.body as string)
+    const body = JSON.parse(fetchMock.mock.calls[1]![1]!.body as string)
+    const [lookup, time] = response!.tool_calls!
+    expect(body.contents).toEqual([
+      ...firstBody.contents,
+      { role: 'model', parts: [
+        { functionCall: { name: 'lookup', args: { q: '天气' }, id: lookup!.id }, thoughtSignature: 'opaque-signature' },
+        { functionCall: { name: 'get_time', args: {}, id: time!.id } },
+      ] },
+      { role: 'user', parts: [
+        { functionResponse: { name: 'lookup', response: { temp: 20 }, id: lookup!.id } },
+        { functionResponse: { name: 'get_time', response: { now: '12:00' }, id: time!.id } },
+      ] },
+    ])
+    expect(body.tools).toEqual(firstBody.tools)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
   it('5xx 会重试一次并成功', async () => {

@@ -56,7 +56,7 @@ describe('gemini.buildChat', () => {
     expect(built.url).toContain('streamGenerateContent')
   })
 
-  it('图片片段转 inline_data，data: URI 拆回 base64，https url 走 file_data', () => {
+  it('图片片段转 inlineData，data: URI 拆回 base64，https url 走 fileData', () => {
     const built = gemini.buildChat(target, {
       messages: [{ role: 'user', content: [
         { type: 'text', text: '看图' },
@@ -68,23 +68,23 @@ describe('gemini.buildChat', () => {
     const body = JSON.parse(built.init.body as string)
     expect(body.contents[0].parts).toEqual([
       { text: '看图' },
-      { inline_data: { mime_type: 'image/png', data: 'AAAA' } },
-      { inline_data: { mime_type: 'image/jpeg', data: 'BBBB' } },
-      { file_data: { file_uri: 'https://x.test/cat.png' } },
+      { inlineData: { mimeType: 'image/png', data: 'AAAA' } },
+      { inlineData: { mimeType: 'image/jpeg', data: 'BBBB' } },
+      { fileData: { fileUri: 'https://x.test/cat.png' } },
     ])
   })
 
-  it('音频片段转 inline_data（audio/*）', () => {
+  it('音频片段转 inlineData（audio/*）', () => {
     const built = gemini.buildChat(target, {
       messages: [{ role: 'user', content: [{ type: 'audio', data: 'AAAA', format: 'mp3' }] }],
     }, false)
     const body = JSON.parse(built.init.body as string)
     expect(body.contents[0].parts).toEqual([
-      { inline_data: { mime_type: 'audio/mp3', data: 'AAAA' } },
+      { inlineData: { mimeType: 'audio/mp3', data: 'AAAA' } },
     ])
   })
 
-  it('工具映射 function_declarations，参数 schema 转 Gemini 子集', () => {
+  it('工具映射 functionDeclarations，参数 schema 转 Gemini 子集', () => {
     const built = gemini.buildChat(target, {
       messages: [{ role: 'user', content: 'x' }],
       tools: [{
@@ -102,7 +102,7 @@ describe('gemini.buildChat', () => {
     }, false)
     const body = JSON.parse(built.init.body as string)
     expect(body.tools).toEqual([{
-      function_declarations: [{
+      functionDeclarations: [{
         name: 'get_weather',
         description: '查天气',
         parameters: {
@@ -115,22 +115,22 @@ describe('gemini.buildChat', () => {
         },
       }],
     }])
-    expect(body.tool_config).toBeUndefined() // auto 不发 tool_config
+    expect(body.toolConfig).toBeUndefined() // auto 不发 toolConfig
   })
 
-  it('tool_choice required → ANY；指定工具 → ANY + allowed_function_names；none → 连 tools 都不发', () => {
+  it('tool_choice required → ANY；指定工具 → ANY + allowedFunctionNames；none → 连 tools 都不发', () => {
     const tools = [{ name: 't', parameters: { type: 'object' } }]
     const required = gemini.buildChat(target, { messages: [{ role: 'user', content: 'x' }], tools, tool_choice: 'required' }, false)
-    expect(JSON.parse(required.init.body as string).tool_config).toEqual({ function_calling_config: { mode: 'ANY' } })
+    expect(JSON.parse(required.init.body as string).toolConfig).toEqual({ functionCallingConfig: { mode: 'ANY' } })
 
     const named = gemini.buildChat(target, { messages: [{ role: 'user', content: 'x' }], tools, tool_choice: { name: 't' } }, false)
-    expect(JSON.parse(named.init.body as string).tool_config).toEqual({ function_calling_config: { mode: 'ANY', allowed_function_names: ['t'] } })
+    expect(JSON.parse(named.init.body as string).toolConfig).toEqual({ functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['t'] } })
 
     const none = gemini.buildChat(target, { messages: [{ role: 'user', content: 'x' }], tools, tool_choice: 'none' }, false)
     expect(JSON.parse(none.init.body as string).tools).toBeUndefined()
   })
 
-  it('assistant 工具调用转 model 的 function_call；tool 消息转 user 的 functionResponse', () => {
+  it('assistant 工具调用转 model 的 functionCall；tool 消息转 user 的 functionResponse', () => {
     const built = gemini.buildChat(target, {
       messages: [
         { role: 'user', content: '天气' },
@@ -141,10 +141,29 @@ describe('gemini.buildChat', () => {
     const body = JSON.parse(built.init.body as string)
     expect(body.contents).toEqual([
       { role: 'user', parts: [{ text: '天气' }] },
-      { role: 'model', parts: [{ function_call: { name: 'get_weather', args: { city: '北京' }, id: 'c1' } }] },
+      { role: 'model', parts: [{ functionCall: { name: 'get_weather', args: { city: '北京' }, id: 'c1' } }] },
       // name 是**函数名**，不是调用 id（用 id 会让上游对不上结果）
       { role: 'user', parts: [{ functionResponse: { name: 'get_weather', response: { temp: 20 }, id: 'c1' } }] },
     ])
+  })
+
+  it('不同轮复用调用 ID 时，各轮结果仍对应当时的工具名', () => {
+    const built = gemini.buildChat(target, {
+      messages: [
+        { role: 'user', content: '先查天气，再查时间' },
+        { role: 'assistant', tool_calls: [{ id: 'call_0', name: 'get_weather', arguments: '{}' }] },
+        { role: 'tool', tool_call_id: 'call_0', content: '{"temp":20}' },
+        { role: 'assistant', tool_calls: [{ id: 'call_0', name: 'get_time', arguments: '{}' }] },
+        { role: 'tool', tool_call_id: 'call_0', content: '{"now":"12:00"}' },
+      ],
+    }, false)
+    const body = JSON.parse(built.init.body as string)
+    expect(body.contents[2]).toEqual({
+      role: 'user', parts: [{ functionResponse: { name: 'get_weather', response: { temp: 20 }, id: 'call_0' } }],
+    })
+    expect(body.contents[4]).toEqual({
+      role: 'user', parts: [{ functionResponse: { name: 'get_time', response: { now: '12:00' }, id: 'call_0' } }],
+    })
   })
 
   it('tool 结果是纯文本时包成 {result: …}', () => {
@@ -216,14 +235,14 @@ describe('gemini.buildChat', () => {
         },
       }],
     }, false)
-    const params = JSON.parse(built.init.body as string).tools[0].function_declarations[0].parameters
+    const params = JSON.parse(built.init.body as string).tools[0].functionDeclarations[0].parameters
     expect(params.properties.filter.type).toBe('object')
     expect(params.properties.list.type).toBe('array')
     // 完全没有线索时退化成最宽松的标量，而不是 null（null 会让参数永远缺失）
     expect(params.properties.plain.type).not.toBe('null')
   })
 
-  it('json:true → response_mime_type；stop 转 stopSequences', () => {
+  it('json:true → responseMimeType；stop 转 stopSequences', () => {
     const built = gemini.buildChat(target, {
       messages: [{ role: 'user', content: 'x' }],
       json: true,
@@ -234,7 +253,7 @@ describe('gemini.buildChat', () => {
     }, false)
     const body = JSON.parse(built.init.body as string)
     expect(body.generationConfig).toMatchObject({
-      response_mime_type: 'application/json',
+      responseMimeType: 'application/json',
       stopSequences: ['END'],
       temperature: 0.5,
       topP: 0.9,
@@ -405,8 +424,8 @@ describe('gemini thoughtSignature（Gemini 2.5/3.x 强制要求回传）', () =>
     const modelContent = body.contents.find((item: { role: string }) => item.role === 'model')
     expect(modelContent.parts).toEqual([
       { text: '让我查一下', thoughtSignature: 'sig-text' },
-      { function_call: { name: 'get_weather', args: { city: '北京' }, id: 'c1' }, thoughtSignature: 'sig-call-1' },
-      { function_call: { name: 'get_time', args: {}, id: 'c2' } },
+      { functionCall: { name: 'get_weather', args: { city: '北京' }, id: 'c1' }, thoughtSignature: 'sig-call-1' },
+      { functionCall: { name: 'get_time', args: {}, id: 'c2' } },
     ])
   })
 
@@ -439,7 +458,7 @@ describe('gemini thoughtSignature（Gemini 2.5/3.x 强制要求回传）', () =>
     const body = JSON.parse(built.init.body as string)
     const modelContent = body.contents.find((item: { role: string }) => item.role === 'model')
     expect(modelContent.parts[0]).toEqual({ text: '答' })
-    expect(modelContent.parts[1]).toEqual({ function_call: { name: 't', args: {}, id: 'c1' } })
+    expect(modelContent.parts[1]).toEqual({ functionCall: { name: 't', args: {}, id: 'c1' } })
     expect('thoughtSignature' in modelContent.parts[0]).toBe(false)
     expect('thoughtSignature' in modelContent.parts[1]).toBe(false)
   })
@@ -570,7 +589,7 @@ describe('gemini 的 generateContent 地址拼接', () => {
 
 /**
  * Gemini 的 REST 响应是 **camelCase**（functionCall / finishReason / usageMetadata），
- * 请求体才是 snake_case。官方 SDK 内部做这层映射，手写 REST 客户端必须自己兜。
+ * 请求也使用 camelCase；响应额外兼容部分网关的 snake_case 写法。
  *
  * 这组测试用**真实端点返回的原始 JSON** 做样本。之前的测试全部用 snake_case 的
  * `function_call` 构造响应，等于拿「自己以为的格式」去验证自己，掩盖了工具调用

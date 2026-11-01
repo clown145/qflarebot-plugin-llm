@@ -419,6 +419,8 @@ if (result.tool_calls?.length) {
 
 `base_url` 填写到 `/v1`（OpenAI/Anthropic）或 `/v1beta`（Gemini）层级，适配器会拼接端点；已包含具体端点的地址也可识别。
 
+Gemini 出站请求使用 REST 的 camelCase 字段（如 `functionCall`、`functionResponse`、`functionDeclarations`），响应仍兼容 snake_case。部分兼容网关无法将 `function_call` 与 `functionResponse` 配对，会丢掉工具结果并报 `Requests ending with a model turn are not supported`；升级 LLM 插件即可修正请求格式，无需迁移 Agent 历史。
+
 配置页内置的供应商模板有 OpenAI、Anthropic、Google Gemini、DeepSeek、OpenRouter、Moonshot、智谱 GLM、阿里云百炼、硅基流动，以及两个「自定义」模板。Ollama 等其它服务用「自定义 OpenAI 兼容」填地址即可。
 
 原生 Azure OpenAI 和 OpenAI Responses 尚未实现，可通过新增协议适配器扩展。

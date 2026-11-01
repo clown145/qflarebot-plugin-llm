@@ -229,6 +229,6 @@ describe('回归：Gemini 的 extra_body 不能被 generationConfig 覆盖', () 
     )
     const config = body['generationConfig'] as Record<string, unknown>
     expect(config['candidateCount']).toBe(1)
-    expect(config['response_mime_type']).toBe('application/json')
+    expect(config['responseMimeType']).toBe('application/json')
   })
 })

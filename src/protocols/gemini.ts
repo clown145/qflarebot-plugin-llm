@@ -14,8 +14,8 @@ import { endpointUrl, mergeUsage, toParts, textOf } from './shared.js'
  * 与 OpenAI/Anthropic 的关键差异：
  * - 鉴权用 `x-goog-api-key` 头，不是 Bearer
  * - `contents: [{role: 'user'|'model', parts: [...]}]`，system 是顶层字段
- * - 多模态 inline：`inline_data: {mime_type, data}`（base64）；url 图片用 `file_data: {file_uri}`
- * - 工具是 `tools: [{function_declarations: [...]}]`，参数 Schema 是受限 JSON Schema 子集
+ * - 多模态 inline：`inlineData: {mimeType, data}`（base64）；url 图片用 `fileData: {fileUri}`
+ * - 工具是 `tools: [{functionDeclarations: [...]}]`，参数 Schema 是受限 JSON Schema 子集
  * - 思考内容是带 `thought: true` 的 text part
  * - 流式端点 `:streamGenerateContent?alt=sse`
  * - tool result 回传为 user role 的 `functionResponse` part（没有独立 tool 角色）
@@ -28,9 +28,9 @@ interface GeminiPart {
   thought?: boolean
   /** 思考签名：Gemini 2.5/3.x 要求带签名的 part 原样回传，缺失会 400 */
   thoughtSignature?: string
-  inline_data?: { mime_type: string; data: string }
-  file_data?: { file_uri: string; mime_type?: string }
-  function_call?: { name: string; args?: Record<string, unknown>; id?: string }
+  inlineData?: { mimeType: string; data: string }
+  fileData?: { fileUri: string; mimeType?: string }
+  functionCall?: { name: string; args?: Record<string, unknown>; id?: string }
   functionResponse?: { name: string; response?: Record<string, unknown>; id?: string }
 }
 
@@ -98,21 +98,21 @@ function convertSchema(schema: Record<string, unknown>): Record<string, unknown>
   return out
 }
 
-/** image/file/audio 片段 → inline_data / file_data；image 的 data: URI 拆回 base64 */
+/** image/file/audio 片段 → inlineData / fileData；image 的 data: URI 拆回 base64 */
 function inlinePart(part: ContentPart, where: string): GeminiPart {
   if (part.type === 'text') return { text: part.text }
   if (part.type === 'audio') {
     if (!part.data) throw new LLMError('bad_request', `${where} 的音频片段需要 base64 data`)
-    return { inline_data: { mime_type: part.media_type ?? `audio/${part.format ?? 'wav'}`, data: part.data } }
+    return { inlineData: { mimeType: part.media_type ?? `audio/${part.format ?? 'wav'}`, data: part.data } }
   }
   if (part.data) {
-    return { inline_data: { mime_type: part.media_type ?? 'application/octet-stream', data: part.data } }
+    return { inlineData: { mimeType: part.media_type ?? 'application/octet-stream', data: part.data } }
   }
   if (part.url) {
     const dataUri = parseDataUri(part.url)
-    if (dataUri) return { inline_data: { mime_type: part.media_type ?? dataUri.mediaType, data: dataUri.data } }
-    // https url 走 file_data（Gemini 服务端拉取）
-    return { file_data: { file_uri: part.url, ...(part.media_type ? { mime_type: part.media_type } : {}) } }
+    if (dataUri) return { inlineData: { mimeType: part.media_type ?? dataUri.mediaType, data: dataUri.data } }
+    // https url 走 fileData（Gemini 服务端拉取）
+    return { fileData: { fileUri: part.url, ...(part.media_type ? { mimeType: part.media_type } : {}) } }
   }
   throw new LLMError('bad_request', `${where} 缺少 url 或 data`)
 }
@@ -133,14 +133,9 @@ function mapMessages(messages: ChatMessage[]): { system: string; contents: Gemin
   const system: string[] = []
   const contents: GeminiContent[] = []
 
-  // 工具调用 id → 函数名。tool 消息只有 id，而 Gemini 的 functionResponse
-  // 要的是函数名；先扫一遍历史建立索引，后面处理 tool 消息时才能填对。
+  // 按消息顺序记录 id → 函数名。Gemini 没返回 id 时会按 part 下标补 id，
+  // 不同轮可能重复；预扫整段历史会让后面的调用覆盖前面工具结果的名字。
   const toolCallNames = new Map<string, string>()
-  for (const message of messages) {
-    for (const call of message.tool_calls ?? []) {
-      if (call.id && call.name) toolCallNames.set(call.id, call.name)
-    }
-  }
 
   const push = (role: GeminiContent['role'], parts: GeminiPart[]) => {
     if (!parts.length) return
@@ -202,8 +197,11 @@ function mapMessages(messages: ChatMessage[]): { system: string; contents: Gemin
 
       parts.push(...textParts)
       for (const entry of callEntries) {
+        toolCallNames.set(entry.call.id, entry.call.name)
+        // 出站统一用 REST 的 camelCase。部分兼容网关只按 functionCall 配对，
+        // 写成 function_call 会导致后面的 functionResponse 被丢弃，最终以 model 结尾。
         parts.push({
-          function_call: {
+          functionCall: {
             name: entry.call.name,
             args: entry.args,
             ...(entry.call.id ? { id: entry.call.id } : {}),
@@ -260,12 +258,12 @@ function mapTools(tools: ToolDefinition[]): Record<string, unknown>[] {
 
 /**
  * Gemini 没有 tool_choice 'none'；表示禁用工具时直接不发送 tools（同 Anthropic 策略）。
- * 'required' → ANY；指定工具 → ANY + allowed_function_names。
+ * 'required' → ANY；指定工具 → ANY + allowedFunctionNames。
  */
 function toolConfig(choice: ChatRequest['tool_choice']): Record<string, unknown> | undefined {
-  if (choice === 'required') return { function_calling_config: { mode: 'ANY' } }
+  if (choice === 'required') return { functionCallingConfig: { mode: 'ANY' } }
   if (typeof choice === 'object' && choice.name) {
-    return { function_calling_config: { mode: 'ANY', allowed_function_names: [choice.name] } }
+    return { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [choice.name] } }
   }
   return undefined // auto / 未传
 }
@@ -366,17 +364,17 @@ function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks:
   if (droppedCallerThinking) delete (body['generationConfig'] as Record<string, unknown>)['thinkingConfig']
   if (mapped.system) body['systemInstruction'] = { parts: [{ text: mapped.system }] }
   if (request.json) {
-    // Gemini 的 JSON 模式：response_mime_type + 宽松 schema
+    // Gemini 的 JSON 模式
     body['generationConfig'] = {
       ...(body['generationConfig'] as Record<string, unknown>),
-      response_mime_type: 'application/json',
+      responseMimeType: 'application/json',
     }
   }
   const sendTools = Boolean(request.tools?.length) && request.tool_choice !== 'none'
   if (sendTools) {
-    body['tools'] = [{ function_declarations: mapTools(request.tools!) }]
+    body['tools'] = [{ functionDeclarations: mapTools(request.tools!) }]
     const config = toolConfig(request.tool_choice)
-    if (config) body['tool_config'] = config
+    if (config) body['toolConfig'] = config
   }
   // **不要往 body 里塞 `stream`**：流式由 URL 上的 `:streamGenerateContent` 决定，
   // body 里多一个 `stream` 字段会被官方端点当成未知字段直接 400：
@@ -389,23 +387,7 @@ function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks:
   }
 }
 
-/**
- * 从一个 part 里取出 functionCall。
- *
- * **响应是 camelCase，请求是 snake_case**——这是 Gemini REST 的既定差异，不是笔误：
- *
- * ```
- * 请求: { "function_call": ... }  /  contents[].parts[].functionCall 响应
- * 响应: { "functionCall": { name, args, id } }
- * ```
- *
- * 官方 SDK 在内部完成这层映射，所以照 SDK 写的代码看不到这个差异；
- * 手写 REST 调用则必须同时接受两种写法。只认 snake_case 的后果是**静默丢工具调用**：
- * 上游正常返回，模型却认为「没有可调用的工具」，对话照常进行但永远不触发函数。
- *
- * 同文件里 `thoughtSignature`、`finishReason`、`usageMetadata` 早就做了双写兜底，
- * 唯独这个字段漏了——工具调用走不通就是因为这一处。
- */
+/** 响应优先读取 REST 的 functionCall，同时兼容网关返回的 function_call。 */
 function asFunctionCall(part: Record<string, unknown>): Record<string, unknown> | undefined {
   const camel = part['functionCall']
   if (isRecord(camel)) return camel
@@ -449,10 +431,6 @@ function parseResponse(json: unknown): ParsedResponse {
       text += partText
       return
     }
-    // Gemini 的 REST 响应是 **camelCase**（functionCall），而请求体是 snake_case（function_call）。
-    // 官方 Python/JS SDK 内部做这层映射，手写 REST 客户端必须自己兜住——
-    // 只读 snake_case 会让工具调用被静默丢弃：上游明明返回了 functionCall，模型侧却拿到空结果，
-    // 表现为「能对话、但从不调用工具」，而且没有任何报错。
     const call = asFunctionCall(raw)
     if (call) {
       const name = asString(call['name'])
