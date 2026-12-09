@@ -7,7 +7,7 @@ import { rebaseSettingsDraft, type SettingsDraftLike } from '../rebase.js'
 import { updateConfig } from '../save.js'
 import { onSavedApplied, state } from '../state.js'
 import type { AppConfigDraft } from '../types.js'
-import { clone } from '../types.js'
+import { clone, dualPurposeImageEditFallback } from '../types.js'
 
 type SettingsDraft = SettingsDraftLike
 
@@ -124,7 +124,7 @@ function buildDefaultSelector(
   fieldName: DefaultModelField,
   value: string,
   emptyLabel: string,
-  emptyHint: string,
+  emptyHint: string | (() => string),
   validHint: string,
 ): DefaultControl {
   const choices = choicesForKind(config, kind)
@@ -146,7 +146,7 @@ function buildDefaultSelector(
   const refreshHint = () => {
     const alias = select.value.trim()
     if (!alias) {
-      hint.textContent = emptyHint
+      hint.textContent = typeof emptyHint === 'function' ? emptyHint() : emptyHint
       hint.className = 'desc'
       return
     }
@@ -196,6 +196,14 @@ export function renderSettings(container: HTMLElement, rerender?: () => void): v
     '调用方不传 model 时使用。',
   )
 
+  const imageEditEmptyHint = (): string => {
+    const fallback = dualPurposeImageEditFallback(config, current.default_image_model ?? '')
+    if (fallback) {
+      return `留空时 editImage 会自动复用当前默认文生图「${fallback}」（兼任改图的外部 OpenAI / Gemini 图像模型）；否则需由调用方显式指定别名。`
+    }
+    return '留空允许：若默认文生图是兼任改图的外部 OpenAI / Gemini 图像模型，editImage 会自动复用；否则调用方需显式指定别名。'
+  }
+
   const multimodalControls = MULTIMODAL_DEFAULTS.map((spec) => ({
     spec,
     control: buildDefaultSelector(
@@ -204,7 +212,7 @@ export function renderSettings(container: HTMLElement, rerender?: () => void): v
       spec.field,
       current[spec.field] ?? '',
       '（不设置）',
-      '留空允许，调用方需显式指定别名。',
+      spec.kind === 'image-edit' ? imageEditEmptyHint : '留空允许，调用方需显式指定别名。',
       '调用对应多模态接口且不传 model 时使用。',
     ),
   }))

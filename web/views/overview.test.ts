@@ -494,4 +494,106 @@ describe('概览页多模态测试', () => {
     expect(toast).not.toHaveBeenCalled()
     expect(showTestResult).not.toHaveBeenCalled()
   })
+
+  it('改图测试区下拉包含兼任改图的外部文生图模型，并准确展示默认回退标签（P1-4）', async () => {
+    state.saved = {
+      providers: [
+        { id: 'oai', name: 'OpenAI', protocol: 'openai', base_url: 'https://oai.test/v1', enabled: true, api_key_set: true },
+        { id: 'resp', name: 'OpenAI Responses', protocol: 'openai-responses', base_url: 'https://resp.test/v1', enabled: true, api_key_set: true },
+        { id: 'gem', name: 'Gemini', protocol: 'gemini', base_url: 'https://gem.test/v1beta', enabled: true, api_key_set: true },
+        { id: 'ant', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://ant.test/v1', enabled: true, api_key_set: true },
+        { id: 'off-prov', name: 'Off', protocol: 'openai', base_url: 'https://off.test/v1', enabled: false, api_key_set: true },
+      ],
+      models: [
+        { alias: 'chat', provider: 'oai', model: 'gpt-4o', enabled: true },
+        { alias: 'explicit-edit', provider: 'oai', model: 'gpt-image-1', kind: 'image-edit', enabled: true },
+        { alias: 'gpt-img', provider: 'oai', model: 'gpt-image-1', kind: 'image', enabled: true },
+        { alias: 'resp-img', provider: 'resp', model: 'gpt-image-1', kind: 'image', enabled: true },
+        { alias: 'gem-img', provider: 'gem', model: 'gemini-2.5-flash-image', kind: 'image', enabled: true },
+        { alias: 'imagen', provider: 'gem', model: 'imagen-3.0-generate-002', kind: 'image', enabled: true },
+        { alias: 'imagen-prefixed', provider: 'gem', model: 'models/imagen-4.0-generate-001', kind: 'image', enabled: true },
+        { alias: 'ant-img', provider: 'ant', model: 'claude-3-7-sonnet', kind: 'image', enabled: true },
+        { alias: 'disabled-img', provider: 'oai', model: 'gpt-image-1', kind: 'image', enabled: false },
+        { alias: 'disabled-prov-img', provider: 'off-prov', model: 'gpt-image-1', kind: 'image', enabled: true },
+      ],
+      workers_ai_models: [
+        { alias: 'wai-img', target: 'flux', kind: 'image', enabled: true },
+        { alias: 'wai-edit', target: 'inpaint', kind: 'image-edit', enabled: true },
+      ],
+      default_model: 'chat',
+      default_image_model: 'gpt-img',
+      request_timeout_ms: 15000,
+      max_retries: 0,
+    }
+    state.config = structuredClone(state.saved)
+
+    const getEditSelect = (root: HTMLElement): HTMLSelectElement => {
+      ;[...root.querySelectorAll('button')].find((b) => b.textContent === '改图')!.click()
+      const label = [...root.querySelectorAll('label')].find((l) => l.textContent === '目标别名')!
+      return document.getElementById(label.getAttribute('for')!) as HTMLSelectElement
+    }
+
+    // 1. default_image_edit_model 为空且 default_image_model 为兼任改图模型 -> 展示复用默认文生图，并列出兼任改图选项
+    const root1 = document.createElement('div')
+    document.body.append(root1)
+    renderOverview(root1, vi.fn())
+    const select1 = getEditSelect(root1)
+    expect([...select1.options].map((o) => ({ value: o.value, text: o.textContent }))).toEqual([
+      { value: '', text: '默认改图模型（复用默认文生图：gpt-img）' },
+      { value: 'explicit-edit', text: 'explicit-edit' },
+      { value: 'gpt-img', text: 'gpt-img（兼任改图）' },
+      { value: 'resp-img', text: 'resp-img（兼任改图）' },
+      { value: 'gem-img', text: 'gem-img（兼任改图）' },
+      { value: 'wai-edit', text: 'wai-edit（Workers AI）' },
+    ])
+
+    // 选中兼任改图模型提交，携带对应 alias
+    vi.mocked(api.testMedia).mockResolvedValueOnce({
+      ok: true,
+      kind: 'image-edit',
+      result: {
+        base64: 'AAAA',
+        contentType: 'image/png',
+        byteSize: 4,
+        images: [{ base64: 'AAAA', contentType: 'image/png', byteSize: 4 }],
+        alias: 'gem-img',
+        provider: 'gem',
+        model: 'gemini-2.5-flash-image',
+        latency_ms: 35,
+      },
+    })
+    select1.value = 'gem-img'
+    const promptId = [...root1.querySelectorAll('label')].find((l) => l.textContent === '改图提示词')!.getAttribute('for')!
+    const urlId = [...root1.querySelectorAll('label')].find((l) => l.textContent === '或源图片 HTTPS 地址')!.getAttribute('for')!
+    ;(document.getElementById(promptId) as HTMLInputElement).value = '加彩虹'
+    ;(document.getElementById(urlId) as HTMLInputElement).value = 'https://example.com/in.png'
+    ;[...root1.querySelectorAll('button')].find((b) => b.textContent === '执行改图')!.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(api.testMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'image-edit', alias: 'gem-img', prompt: '加彩虹', image: 'https://example.com/in.png' }),
+    )
+    root1.remove()
+
+    // 2. default_image_edit_model 为空但 default_image_model 指向 imagen / anthropic / workers-ai -> 保持普通默认标签
+    for (const nonDualDefault of ['imagen', 'ant-img', 'wai-img', 'disabled-img', 'disabled-prov-img']) {
+      state.saved!.default_image_model = nonDualDefault
+      delete state.saved!.default_image_edit_model
+      const root = document.createElement('div')
+      document.body.append(root)
+      renderOverview(root, vi.fn())
+      const sel = getEditSelect(root)
+      expect(sel.options[0]?.textContent, nonDualDefault).toBe('（使用默认模型）')
+      root.remove()
+    }
+
+    // 3. 显式配置了 default_image_edit_model 时，优先展示显式默认改图模型
+    state.saved!.default_image_model = 'gpt-img'
+    state.saved!.default_image_edit_model = 'explicit-edit'
+    const root3 = document.createElement('div')
+    document.body.append(root3)
+    renderOverview(root3, vi.fn())
+    const select3 = getEditSelect(root3)
+    expect(select3.options[0]?.textContent).toBe('（使用默认模型：explicit-edit）')
+    root3.remove()
+  })
 })

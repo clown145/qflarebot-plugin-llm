@@ -8,7 +8,7 @@ import type {
   ReasoningEffort,
   WorkersAIBinding,
 } from '../src/config/types.js'
-import { CAPABILITY_VALUES, REASONING_EFFORTS, isModelKind, isProtocolId } from '../src/config/types.js'
+import { CAPABILITY_VALUES, REASONING_EFFORTS, isModelKind, isProtocolId, modelKindOf } from '../src/config/types.js'
 import { canReuseSecret } from '../src/config/secrets.js'
 import { DEFAULT_TIMEOUT_MS } from '../src/config/defaults.js'
 
@@ -114,6 +114,36 @@ export function uniqueAliasAcross(
     const next = `${base}-${i}`
     if (!used.has(next)) return next
   }
+}
+
+const IMAGEN_MODEL_RE = /^(?:models\/)?imagen-/i
+
+/** 判断外部文生图模型是否天然兼任改图（OpenAI / OpenAI Responses / 非 Imagen 的 Gemini，且模型与供应商均启用） */
+export function isDualPurposeImageModel(
+  model: ModelConfig,
+  providers: ReadonlyArray<Pick<ProviderDraft, 'id' | 'protocol' | 'enabled'>>,
+): boolean {
+  if (!model.enabled || modelKindOf(model) !== 'image') return false
+  const provider = providers.find((item) => item.id === model.provider)
+  if (!provider?.enabled) return false
+  return (
+    provider.protocol === 'openai' ||
+    provider.protocol === 'openai-responses' ||
+    (provider.protocol === 'gemini' && !IMAGEN_MODEL_RE.test(model.model.trim()))
+  )
+}
+
+/** 未设置默认改图别名时，解析可被 editImage 自动复用的默认文生图别名 */
+export function dualPurposeImageEditFallback(
+  config: Pick<AppConfigDraft, 'providers' | 'models' | 'workers_ai_models' | 'default_image_model'>,
+  overrideDefaultImage?: string,
+): string {
+  const defaultImage = (overrideDefaultImage ?? config.default_image_model ?? '').trim()
+  if (!defaultImage) return ''
+  const extMatches = config.models.filter((item) => item.alias === defaultImage)
+  const waiMatches = (config.workers_ai_models ?? []).filter((item) => item.alias === defaultImage)
+  if (extMatches.length !== 1 || waiMatches.length > 0) return ''
+  return isDualPurposeImageModel(extMatches[0]!, config.providers) ? defaultImage : ''
 }
 
 function sanitizeModel(model: ModelConfig): ModelConfig {

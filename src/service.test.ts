@@ -1825,3 +1825,257 @@ describe('Round-3 回归：流式超时/取消优先归因、残留脱敏与非�
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })
+
+describe('editImage() 复用兼任改图的外部文生图模型', () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1])
+  const pngB64 = bytesToBase64(pngBytes)
+
+  function dualImageConfig(): StoredConfig {
+    const cfg = multimodalConfig()
+    cfg.providers.push(
+      { id: 'oai-resp', name: 'OpenAI Responses', protocol: 'openai-responses', base_url: 'https://resp.test/v1', api_key: 'sk-r', enabled: true },
+      { id: 'gem', name: 'Gemini', protocol: 'gemini', base_url: 'https://generativelanguage.googleapis.com/v1beta', api_key: 'sk-g', enabled: true },
+      { id: 'ant', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://ant.test/v1', api_key: 'sk-a', enabled: true },
+    )
+    cfg.models.push(
+      { alias: 'gpt-img', provider: 'p', model: 'gpt-image-1', kind: 'image', enabled: true },
+      { alias: 'resp-img', provider: 'oai-resp', model: 'gpt-image-1', kind: 'image', enabled: true },
+      { alias: 'gem-img', provider: 'gem', model: 'gemini-2.5-flash-image', kind: 'image', enabled: true },
+      { alias: 'imagen', provider: 'gem', model: 'imagen-3.0-generate-002', kind: 'image', enabled: true },
+      { alias: 'ant-img', provider: 'ant', model: 'claude-3-7-sonnet', kind: 'image', enabled: true },
+    )
+    return cfg
+  }
+
+  it('显式传入 OpenAI / OpenAI Responses 的 kind:image 别名时，editImage 直接走 /images/edits', async () => {
+    const urls: string[] = []
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      urls.push(String(url))
+      return jsonResponse({ data: [{ b64_json: pngB64 }] })
+    })
+    const llm = client(fetchMock, dualImageConfig())
+
+    const oaiRes = await llm.editImage({ model: 'gpt-img', prompt: '换成雪景', image: pngBytes })
+    expect(oaiRes).toMatchObject({ alias: 'gpt-img', provider: 'p', model: 'gpt-image-1', contentType: 'image/png' })
+    expect(urls[0]).toBe('https://api.test/v1/images/edits')
+
+    const respRes = await llm.editImage({ model: 'resp-img', prompt: '换成夜景', image: pngBytes })
+    expect(respRes).toMatchObject({ alias: 'resp-img', provider: 'oai-resp', model: 'gpt-image-1', contentType: 'image/png' })
+    expect(urls[1]).toBe('https://resp.test/v1/images/edits')
+  })
+
+  it('显式传入 Gemini 原生图像模型（kind:image）时，editImage 直接走 :generateContent', async () => {
+    const urls: string[] = []
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      urls.push(String(url))
+      return jsonResponse({
+        candidates: [{
+          content: {
+            parts: [{ inlineData: { mimeType: 'image/png', data: pngB64 } }],
+          },
+          finishReason: 'STOP',
+        }],
+      })
+    })
+    const llm = client(fetchMock, dualImageConfig())
+
+    const gemRes = await llm.editImage({ model: 'gem-img', prompt: '加上彩虹', image: pngBytes })
+    expect(gemRes).toMatchObject({ alias: 'gem-img', provider: 'gem', model: 'gemini-2.5-flash-image', contentType: 'image/png' })
+    expect(urls[0]).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent')
+  })
+
+  it('未设置 default_image_edit_model 时，省略 model 自动回退到可兼任改图的 default_image_model；已设置时优先用 default_image_edit_model', async () => {
+    const urls: string[] = []
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      urls.push(String(url))
+      if (String(url).includes(':generateContent')) {
+        return jsonResponse({
+          candidates: [{
+            content: { parts: [{ inlineData: { mimeType: 'image/png', data: pngB64 } }] },
+            finishReason: 'STOP',
+          }],
+        })
+      }
+      return jsonResponse({ data: [{ b64_json: pngB64 }] })
+    })
+
+    // 1. default_image_edit_model 为空 + default_image_model 是 OpenAI gpt-image-1 -> 自动复用
+    const oaiCfg = dualImageConfig()
+    oaiCfg.default_image_edit_model = ''
+    oaiCfg.default_image_model = 'gpt-img'
+    const oaiRes = await client(fetchMock, oaiCfg).editImage({ prompt: '加滤镜', image: pngBytes })
+    expect(oaiRes).toMatchObject({ alias: 'gpt-img', provider: 'p', model: 'gpt-image-1' })
+    expect(urls[0]).toBe('https://api.test/v1/images/edits')
+
+    // 2. default_image_edit_model 为空 + default_image_model 是 Gemini gemini-2.5-flash-image -> 自动复用
+    const gemCfg = dualImageConfig()
+    gemCfg.default_image_edit_model = ''
+    gemCfg.default_image_model = 'gem-img'
+    const gemRes = await client(fetchMock, gemCfg).editImage({ prompt: '换背景', image: pngBytes })
+    expect(gemRes).toMatchObject({ alias: 'gem-img', provider: 'gem', model: 'gemini-2.5-flash-image' })
+    expect(urls[1]).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent')
+
+    // 3. default_image_edit_model 已设置时优先级不变，不会误回退到 default_image_model
+    const bothCfg = dualImageConfig()
+    bothCfg.default_image_edit_model = 'edit'
+    bothCfg.default_image_model = 'gem-img'
+    const explicitDefaultRes = await client(fetchMock, bothCfg).editImage({ prompt: '保留优先', image: pngBytes })
+    expect(explicitDefaultRes).toMatchObject({ alias: 'edit', provider: 'p', model: 'gpt-image-1' })
+    expect(urls[2]).toBe('https://api.test/v1/images/edits')
+  })
+
+  it('仍拒绝 imagen-*、anthropic、chat/stt/tts 以及 workers-ai 的 kind:image 绑定', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+    const workersAi = makeWorkersAIService()
+    const cfg = dualImageConfig()
+    const llm = new LLM({ store: fixedStore(cfg), logger, fetch: fetchMock, workersAi })
+
+    // 显式调用：Imagen 与 Anthropic 的 kind:image -> unsupported
+    await expect(llm.editImage({ model: 'imagen', prompt: 'x', image: pngBytes }))
+      .rejects.toMatchObject({ code: 'unsupported', provider: 'gem', alias: 'imagen' })
+    await expect(llm.editImage({ model: 'ant-img', prompt: 'x', image: pngBytes }))
+      .rejects.toMatchObject({ code: 'unsupported', provider: 'ant', alias: 'ant-img' })
+
+    // 显式调用：chat / stt / tts / workers-ai(image) -> bad_request
+    await expect(llm.editImage({ model: 'chat', prompt: 'x', image: pngBytes }))
+      .rejects.toMatchObject({ code: 'bad_request', provider: 'p', alias: 'chat' })
+    await expect(llm.editImage({ model: 'listen', prompt: 'x', image: pngBytes }))
+      .rejects.toMatchObject({ code: 'bad_request', provider: 'p', alias: 'listen' })
+    await expect(llm.editImage({ model: 'voice', prompt: 'x', image: pngBytes }))
+      .rejects.toMatchObject({ code: 'bad_request', provider: 'p', alias: 'voice' })
+    await expect(llm.editImage({ model: 'wai-img', prompt: 'x', image: pngBytes }))
+      .rejects.toMatchObject({ code: 'bad_request', provider: 'workers-ai', alias: 'wai-img' })
+
+    // 默认回退：default_image_edit_model 为空且 default_image_model 指向不支持改图的模型 -> config（未设置默认改图模型别名）
+    for (const fallbackAlias of ['imagen', 'ant-img', 'wai-img']) {
+      const noEditCfg = dualImageConfig()
+      noEditCfg.default_image_edit_model = ''
+      noEditCfg.default_image_model = fallbackAlias
+      const fallbackLlm = new LLM({ store: fixedStore(noEditCfg), logger, fetch: fetchMock, workersAi })
+      await expect(fallbackLlm.editImage({ prompt: 'x', image: pngBytes }))
+        .rejects.toMatchObject({ code: 'config', message: expect.stringContaining('未设置默认改图模型别名') })
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(workersAi.editImage).not.toHaveBeenCalled()
+  })
+
+  it('LLM.resolve(alias, { kind: "image-edit" }) 与 resolveEditTarget 对齐，且 listModels 仍严格按 kind 过滤（P1-4）', async () => {
+    const workersAi = makeWorkersAIService()
+    const cfg = dualImageConfig()
+    cfg.models.push(
+      { alias: 'imagen-edit', provider: 'gem', model: 'models/imagen-4.0-generate-001', kind: 'image-edit', enabled: true },
+      { alias: 'ant-edit', provider: 'ant', model: 'claude-3-7-sonnet', kind: 'image-edit', enabled: true },
+    )
+    const llm = new LLM({ store: fixedStore(cfg), logger, workersAi })
+
+    // 1. 显式传入兼任改图的外部 kind:image 别名（OpenAI / OpenAI Responses / Gemini 原生图像）可成功 resolve
+    await expect(llm.resolve('gpt-img', { kind: 'image-edit' })).resolves.toMatchObject({
+      alias: 'gpt-img',
+      provider: 'p',
+      provider_name: 'P',
+      model: 'gpt-image-1',
+      kind: 'image',
+    })
+    await expect(llm.resolve('resp-img', { kind: 'image-edit' })).resolves.toMatchObject({
+      alias: 'resp-img',
+      provider: 'oai-resp',
+      provider_name: 'OpenAI Responses',
+      model: 'gpt-image-1',
+      kind: 'image',
+    })
+    await expect(llm.resolve('gem-img', { kind: 'image-edit' })).resolves.toMatchObject({
+      alias: 'gem-img',
+      provider: 'gem',
+      provider_name: 'Gemini',
+      model: 'gemini-2.5-flash-image',
+      kind: 'image',
+    })
+
+    // 2. listModels({ kind: 'image-edit' }) 仍严格按配置的 kind 过滤，不混入 kind:image 别名
+    const editList = await llm.listModels({ kind: 'image-edit' })
+    expect(editList.map((m) => m.alias)).toEqual(['edit', 'imagen-edit', 'ant-edit', 'wai-edit'])
+
+    // 3. 拒绝不支持改图的模型：imagen-* / anthropic -> unsupported；workers-ai image / 非图模型 -> bad_request
+    await expect(llm.resolve('imagen', { kind: 'image-edit' })).rejects.toMatchObject({
+      code: 'unsupported',
+      provider: 'gem',
+      alias: 'imagen',
+    })
+    await expect(llm.resolve('imagen-edit', { kind: 'image-edit' })).rejects.toMatchObject({
+      code: 'unsupported',
+      provider: 'gem',
+      alias: 'imagen-edit',
+    })
+    await expect(llm.resolve('ant-img', { kind: 'image-edit' })).rejects.toMatchObject({
+      code: 'unsupported',
+      provider: 'ant',
+      alias: 'ant-img',
+    })
+    await expect(llm.resolve('ant-edit', { kind: 'image-edit' })).rejects.toMatchObject({
+      code: 'unsupported',
+      provider: 'ant',
+      alias: 'ant-edit',
+    })
+    await expect(llm.resolve('wai-img', { kind: 'image-edit' })).rejects.toMatchObject({
+      code: 'bad_request',
+      provider: 'workers-ai',
+      alias: 'wai-img',
+    })
+    await expect(llm.resolve('chat', { kind: 'image-edit' })).rejects.toMatchObject({
+      code: 'bad_request',
+      provider: 'p',
+      alias: 'chat',
+    })
+
+    // 4. Workers AI 显式 image-edit 绑定在就绪时可 resolve，未就绪时仍抛 config
+    await expect(llm.resolve('wai-edit', { kind: 'image-edit' })).resolves.toMatchObject({
+      alias: 'wai-edit',
+      provider: 'workers-ai',
+      provider_name: 'Workers AI',
+      source: 'workers-ai',
+      kind: 'image-edit',
+    })
+    const unavailableLlm = new LLM({ store: fixedStore(cfg), logger, workersAi: null })
+    await expect(unavailableLlm.resolve('wai-edit', { kind: 'image-edit' })).rejects.toMatchObject({
+      code: 'config',
+      provider: 'workers-ai',
+      alias: 'wai-edit',
+    })
+
+    // 5. default_image_edit_model 为空时自动回退到兼任改图的 default_image_model；已设置时优先使用 default_image_edit_model
+    const oaiFallbackCfg = dualImageConfig()
+    oaiFallbackCfg.default_image_edit_model = ''
+    oaiFallbackCfg.default_image_model = 'gpt-img'
+    await expect(
+      new LLM({ store: fixedStore(oaiFallbackCfg), logger }).resolve(undefined, { kind: 'image-edit' }),
+    ).resolves.toMatchObject({ alias: 'gpt-img', provider: 'p', model: 'gpt-image-1', kind: 'image' })
+
+    const gemFallbackCfg = dualImageConfig()
+    gemFallbackCfg.default_image_edit_model = ''
+    gemFallbackCfg.default_image_model = 'gem-img'
+    await expect(
+      new LLM({ store: fixedStore(gemFallbackCfg), logger }).resolve(undefined, { kind: 'image-edit' }),
+    ).resolves.toMatchObject({ alias: 'gem-img', provider: 'gem', model: 'gemini-2.5-flash-image', kind: 'image' })
+
+    const explicitDefaultCfg = dualImageConfig()
+    explicitDefaultCfg.default_image_edit_model = 'edit'
+    explicitDefaultCfg.default_image_model = 'gem-img'
+    await expect(
+      new LLM({ store: fixedStore(explicitDefaultCfg), logger }).resolve(undefined, { kind: 'image-edit' }),
+    ).resolves.toMatchObject({ alias: 'edit', provider: 'p', kind: 'image-edit' })
+
+    // 6. default_image_edit_model 为空且 default_image_model 不可兼任改图（或为空）时，抛「未设置默认改图模型别名」
+    for (const fallbackAlias of ['', 'imagen', 'ant-img', 'wai-img']) {
+      const noEditCfg = dualImageConfig()
+      noEditCfg.default_image_edit_model = ''
+      noEditCfg.default_image_model = fallbackAlias
+      await expect(
+        new LLM({ store: fixedStore(noEditCfg), logger, workersAi }).resolve(undefined, { kind: 'image-edit' }),
+      ).rejects.toMatchObject({
+        code: 'config',
+        message: expect.stringContaining('未设置默认改图模型别名'),
+      })
+    }
+  })
+})

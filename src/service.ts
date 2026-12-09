@@ -23,12 +23,13 @@ import type {
   Usage,
 } from './contract.js'
 import type { ModelConfig, ProviderConfig, StoredConfig } from './config/types.js'
-import { LIMITS, modelKindOf } from './config/types.js'
+import { LIMITS, defaultAliasForKind, modelKindOf } from './config/types.js'
 import {
   listModels as listConfiguredModels,
   resolveAnyTarget,
   resolveProvider,
   toResolvedModel,
+  type ResolvedAnyTarget,
   type ResolvedTarget,
 } from './config/resolve.js'
 import { withDefaultModel } from './commands/switch.js'
@@ -129,7 +130,11 @@ export class LLM implements LLMService {
   }
 
   async resolve(alias?: string, opts?: { kind?: ModelKind }): Promise<ResolvedModel> {
-    const target = resolveAnyTarget(await this.requireConfig(), alias, opts)
+    const config = await this.requireConfig()
+    const target =
+      opts?.kind === 'image-edit'
+        ? resolveEditTarget(config, alias)
+        : resolveAnyTarget(config, alias, opts)
     if (target.source === 'workers-ai') {
       this.requireWorkersAI(target.binding.alias)
       if (!(await this.isWorkersAIReady())) {
@@ -501,7 +506,7 @@ export class LLM implements LLMService {
     }
     normalizeImageDimensions(request)
     const config = await this.requireConfig()
-    const resolved = resolveAnyTarget(config, request.model, { kind: 'image-edit' })
+    const resolved = resolveEditTarget(config, request.model)
     const startedAt = Date.now()
 
     if (resolved.source === 'workers-ai') {
@@ -1088,6 +1093,79 @@ export class LLM implements LLMService {
       ...errorFields(err),
     })
   }
+}
+
+/**
+ * 判断一个外部文生图模型是否天然兼任改图。
+ *
+ * OpenAI（`gpt-image-1`、`dall-e-2` 及兼容网关）与 Gemini 原生图像模型（`gemini-2.5-flash-image` 等）
+ * 的同一个模型名同时支持文生图与改图；允许在 `editImage()` 中直接复用 `kind: 'image'` 别名，
+ * 避免用户为同一外部模型重复配置两遍。
+ *
+ * Workers AI 的 `image` 与 `image-edit` 对应独立适配器与启用槽位，不适用此复用；
+ * Anthropic 与 Gemini `imagen-*` 均不支持改图，同样排除。
+ */
+export function supportsDualImageEdit(target: ResolvedAnyTarget): boolean {
+  if (target.source !== 'provider') return false
+  if (modelKindOf(target.model) !== 'image') return false
+  const protocol = target.provider.protocol
+  return (
+    protocol === 'openai' ||
+    protocol === 'openai-responses' ||
+    (protocol === 'gemini' && !isImagenModel(target.model.model))
+  )
+}
+
+function assertExternalEditSupported(target: ResolvedAnyTarget): ResolvedAnyTarget {
+  if (target.source === 'provider') {
+    if (target.provider.protocol === 'anthropic') {
+      throw new LLMError('unsupported', 'Anthropic 协议不支持改图能力', {
+        provider: target.provider.id,
+        alias: target.model.alias,
+      })
+    }
+    if (target.provider.protocol === 'gemini' && isImagenModel(target.model.model)) {
+      throw new LLMError('unsupported', 'Imagen :predict 接口暂不支持改图，请改用 Gemini 原生图像模型', {
+        provider: target.provider.id,
+        alias: target.model.alias,
+      })
+    }
+  }
+  return target
+}
+
+function resolveEditTarget(config: StoredConfig, alias?: string): ResolvedAnyTarget {
+  const explicit = alias?.trim() ?? ''
+  if (explicit) {
+    try {
+      return assertExternalEditSupported(resolveAnyTarget(config, explicit, { kind: 'image-edit' }))
+    } catch (err) {
+      if (!(err instanceof LLMError) || err.code !== 'bad_request') throw err
+      const candidate = resolveAnyTarget(config, explicit)
+      if (supportsDualImageEdit(candidate)) return candidate
+      if (candidate.source === 'provider' && modelKindOf(candidate.model) === 'image') {
+        assertExternalEditSupported(candidate)
+      }
+      throw err
+    }
+  }
+
+  const defaultEdit = defaultAliasForKind(config, 'image-edit')
+  if (defaultEdit) {
+    return assertExternalEditSupported(resolveAnyTarget(config, undefined, { kind: 'image-edit' }))
+  }
+
+  const defaultImage = defaultAliasForKind(config, 'image')
+  if (defaultImage) {
+    try {
+      const candidate = resolveAnyTarget(config, defaultImage, { kind: 'image' })
+      if (supportsDualImageEdit(candidate)) return candidate
+    } catch {
+      // 默认文生图别名无效/已停用/不兼容时，保持原有的「未设置默认改图模型别名」配置错误
+    }
+  }
+
+  return resolveAnyTarget(config, undefined, { kind: 'image-edit' })
 }
 
 /**

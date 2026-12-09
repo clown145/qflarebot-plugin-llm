@@ -5,7 +5,7 @@ import { showTestResult } from '../dialogs.js'
 import { clear, field, fieldError, formatTime, h } from '../dom.js'
 import { state } from '../state.js'
 import type { AppConfigDraft, Tab } from '../types.js'
-import { toInput } from '../types.js'
+import { dualPurposeImageEditFallback, isDualPurposeImageModel, toInput } from '../types.js'
 
 type MediaMode = Exclude<ModelKind, 'chat'>
 
@@ -104,21 +104,42 @@ function testOptions(): HTMLSelectElement {
 
 function mediaAliasSelect(config: AppConfigDraft, mode: MediaMode): HTMLSelectElement {
   const select = h('select')
-  const defaultAlias = config[defaultFieldForKind(mode)] ?? ''
+  const defaultAlias = (config[defaultFieldForKind(mode)] ?? '').trim()
+  const fallbackAlias = mode === 'image-edit' && !defaultAlias ? dualPurposeImageEditFallback(config) : ''
+  const defaultLabel = defaultAlias
+    ? `（使用默认模型：${defaultAlias}）`
+    : fallbackAlias
+      ? `默认改图模型（复用默认文生图：${fallbackAlias}）`
+      : '（使用默认模型）'
   select.append(
     h('option', {
       value: '',
-      text: defaultAlias ? `（使用默认模型：${defaultAlias}）` : '（使用默认模型）',
+      text: defaultLabel,
     }),
   )
+  const seenAliases = new Set<string>()
   for (const model of config.models) {
     if (modelKindOf(model) !== mode) continue
+    seenAliases.add(model.alias)
     select.append(
       h('option', {
         value: model.alias,
         text: model.enabled ? model.alias : `${model.alias}（已停用）`,
       }),
     )
+  }
+  if (mode === 'image-edit') {
+    for (const model of config.models) {
+      if (seenAliases.has(model.alias)) continue
+      if (!isDualPurposeImageModel(model, config.providers)) continue
+      seenAliases.add(model.alias)
+      select.append(
+        h('option', {
+          value: model.alias,
+          text: `${model.alias}（兼任改图）`,
+        }),
+      )
+    }
   }
   for (const binding of config.workers_ai_models ?? []) {
     if (modelKindOf(binding) !== mode) continue

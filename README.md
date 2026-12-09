@@ -389,7 +389,7 @@ const llm = ctx.service<LLMService>('llm')
 const img = await llm.generateImage({ prompt: '一只戴眼镜的橘猫，赛博朋克风格', size: '1024x1024' })
 // img.base64（纯 Base64，无 data: 前缀）、img.contentType、img.byteSize、img.images
 
-// 2. 改图（省略 model 时使用 default_image_edit_model）
+// 2. 改图（省略 model 时优先使用 default_image_edit_model，未设置时自动复用兼任改图的外部 default_image_model）
 const edited = await llm.editImage({
   prompt: '把背景换成雪山',
   image: { base64: img.base64, contentType: img.contentType },
@@ -412,6 +412,8 @@ const tts = await llm.speak({ text: '你好，世界', voice: 'alloy', format: '
 | `gemini` | ✅ `generateContent`（`responseModalities: ['TEXT','IMAGE']`）与 Imagen `:predict` | ✅ `generateContent`（`inlineData` 图文输入输出；Imagen 抛 `unsupported`） | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` |
 | `anthropic` | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` |
 | `workers-ai`（可选桥接） | ✅ 委托 `workers-ai.generateImage` | ✅ 委托 `workers-ai.editImage` | ✅ 委托 `workers-ai.transcribe` | ✅ 委托 `workers-ai.speak` |
+
+> 外部 OpenAI / OpenAI Responses 与 Gemini 原生图像模型（非 `imagen-*`）同时支持生图与改图：在 `editImage()` 中可直接传入 `kind: 'image'` 别名，且当 `default_image_edit_model` 为空时会自动回退到符合条件的 `default_image_model`，无需为同一模型重复配置别名。Workers AI 的 `image` 与 `image-edit` 绑定相互独立，不适用此复用。
 
 ### 可选集成 `qflarebot-plugin-workers-ai`
 

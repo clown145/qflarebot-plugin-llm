@@ -123,4 +123,64 @@ describe('默认设置的保存', () => {
     expect(state.config.default_stt_model).toBeUndefined()
     expect(state.config.default_tts_model).toBe('wai-tts')
   })
+
+  it('默认改图别名留空时清晰提示自动复用兼任改图的默认文生图模型，并随默认文生图切换实时更新（P1-4）', () => {
+    state.config = {
+      providers: [
+        { id: 'oai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.test/v1', enabled: true, api_key_set: true },
+        { id: 'gem', name: 'Gemini', protocol: 'gemini', base_url: 'https://gem.test/v1beta', enabled: true, api_key_set: true },
+      ],
+      models: [
+        { alias: 'gpt-img', provider: 'oai', model: 'gpt-image-1', kind: 'image', enabled: true },
+        { alias: 'imagen', provider: 'gem', model: 'imagen-3.0-generate-002', kind: 'image', enabled: true },
+        { alias: 'edit-only', provider: 'oai', model: 'gpt-image-1', kind: 'image-edit', enabled: true },
+      ],
+      workers_ai_models: [
+        { alias: 'wai-img', target: 'flux', kind: 'image', enabled: true },
+      ],
+      default_model: '',
+      request_timeout_ms: 15000,
+      max_retries: 0,
+    }
+    state.saved = structuredClone(state.config)
+
+    const root = document.createElement('div')
+    document.body.append(root)
+    renderSettings(root)
+
+    const controlByLabel = (labelText: string) => {
+      const label = [...root.querySelectorAll('label')].find((el) => el.textContent === labelText)!
+      const select = document.getElementById(label.getAttribute('for')!) as HTMLSelectElement
+      const hint = label.closest('.field')!.parentElement!.querySelector<HTMLElement>('.desc')!
+      return { select, hint }
+    }
+
+    const img = controlByLabel('默认文生图别名')
+    const edit = controlByLabel('默认改图别名')
+
+    // 1. 默认文生图与默认改图均留空：说明留空时会自动复用兼任改图的外部 OpenAI / Gemini 默认文生图
+    expect(edit.hint.textContent).toContain('OpenAI / Gemini')
+    expect(edit.hint.textContent).toContain('editImage')
+    expect(edit.hint.textContent).toContain('默认文生图')
+    expect(edit.hint.textContent).toContain('显式指定别名')
+
+    // 2. 选择兼任改图的 gpt-img 作为默认文生图：改图提示实时显示将自动复用「gpt-img」
+    img.select.value = 'gpt-img'
+    img.select.dispatchEvent(new Event('change'))
+    expect(edit.hint.textContent).toContain('gpt-img')
+    expect(edit.hint.textContent).toContain('自动复用')
+
+    // 3. 切到不支持改图的 imagen 或 Workers AI 文生图：退回通用说明，不再提示复用该别名
+    for (const nonDual of ['imagen', 'wai-img']) {
+      img.select.value = nonDual
+      img.select.dispatchEvent(new Event('change'))
+      expect(edit.hint.textContent, nonDual).not.toContain(`「${nonDual}」`)
+      expect(edit.hint.textContent, nonDual).toContain('OpenAI / Gemini')
+    }
+
+    // 4. 显式选择默认改图别名后，展示常规激活提示
+    edit.select.value = 'edit-only'
+    edit.select.dispatchEvent(new Event('change'))
+    expect(edit.hint.textContent).toBe('调用对应多模态接口且不传 model 时使用。')
+  })
 })
