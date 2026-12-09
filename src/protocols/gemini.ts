@@ -508,9 +508,11 @@ function geminiUsage(raw: unknown): Usage | undefined {
   // OpenAI 的 `completion_tokens` 本来就是含推理 token 的，所以并进 output
   // 是跨协议一致的口径，不需要为此扩展契约（Usage 没有 reasoning_tokens 字段）。
   const thoughts = asNumber(raw['thoughts_token_count'] ?? raw['thoughtsTokenCount']) ?? 0
+  const cached = asNumber(raw['cached_content_token_count'] ?? raw['cachedContentTokenCount'])
   if (input !== undefined) usage.input_tokens = input
   if (output !== undefined) usage.output_tokens = output + thoughts
   if (total !== undefined) usage.total_tokens = total
+  if (cached !== undefined) usage.cached_tokens = cached
   return Object.keys(usage).length ? usage : undefined
 }
 

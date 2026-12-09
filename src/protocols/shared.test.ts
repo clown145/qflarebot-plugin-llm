@@ -71,4 +71,18 @@ describe('mergeUsage', () => {
     expect(mergeUsage(undefined, { input_tokens: 1 })).toEqual({ input_tokens: 1 })
     expect(mergeUsage({ input_tokens: 1 }, undefined)).toEqual({ input_tokens: 1 })
   })
+
+  it('流式合并保留 cached_tokens 与 cache_creation_input_tokens', () => {
+    const merged = mergeUsage(
+      { input_tokens: 1000, output_tokens: 1, total_tokens: 1001, cached_tokens: 800, cache_creation_input_tokens: 100 },
+      { output_tokens: 40, total_tokens: 40 },
+    )
+    expect(merged).toEqual({
+      input_tokens: 1000,
+      output_tokens: 40,
+      total_tokens: 1040,
+      cached_tokens: 800,
+      cache_creation_input_tokens: 100,
+    })
+  })
 })

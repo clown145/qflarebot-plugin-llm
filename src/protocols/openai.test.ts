@@ -54,6 +54,30 @@ describe('openai.buildChat', () => {
     expect(body.messages).toEqual([{ role: 'user', content: 'hi' }])
   })
 
+  it.each([
+    ['https://api.openai.com/v1', 'max_completion_tokens'],
+    ['https://api.openai.com.example/v1', 'max_tokens'],
+  ])('按接口地址选择唯一的输出上限字段：%s', (baseUrl, field) => {
+    const built = openai.buildChat({ ...target, provider: { ...target.provider, base_url: baseUrl } }, {
+      messages: [{ role: 'user', content: 'hi' }],
+      max_tokens: 512,
+      extra_body: { max_tokens: 256 },
+    }, false)
+    const body = JSON.parse(built.init.body as string)
+    expect(body[field]).toBe(512)
+    expect(body).not.toHaveProperty(field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens')
+  })
+
+  it('兼容网关可显式使用原生 max_completion_tokens，避免和公共上限同时发送', () => {
+    const built = openai.buildChat(target, {
+      messages: [{ role: 'user', content: 'hi' }],
+      extra_body: { max_completion_tokens: 512, max_tokens: 256 },
+    }, true)
+    const body = JSON.parse(built.init.body as string)
+    expect(body.max_completion_tokens).toBe(512)
+    expect(body).not.toHaveProperty('max_tokens')
+  })
+
   it('工具、JSON 与 extra_body 的合并顺序', () => {
     const built = openai.buildChat(target, {
       messages: [{ role: 'user', content: 'hi' }],
@@ -249,5 +273,75 @@ describe('openai 多模态内容', () => {
     }, false)
     const body = JSON.parse(built.init.body as string)
     expect(body.messages[0].content).toBe('只有文本')
+  })
+})
+
+describe('openai 缓存统计、prompt_cache_key 与 stream_options', () => {
+  it('解析 OpenAI prompt_tokens_details.cached_tokens 与 DeepSeek prompt_cache_hit_tokens', () => {
+    const oai = openai.parseResponse({
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 20,
+        total_tokens: 1020,
+        prompt_tokens_details: { cached_tokens: 800 },
+      },
+    })
+    expect(oai.usage).toEqual({
+      input_tokens: 1000,
+      output_tokens: 20,
+      total_tokens: 1020,
+      cached_tokens: 800,
+    })
+
+    const ds = openai.parseResponse({
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 500,
+        completion_tokens: 10,
+        total_tokens: 510,
+        prompt_cache_hit_tokens: 450,
+      },
+    })
+    expect(ds.usage?.cached_tokens).toBe(450)
+  })
+
+  it('cache_key 仅在官方 api.openai.com 映射为 prompt_cache_key，第三方网关不发，且支持 onBadRequest 降级', () => {
+    const relay = openai.buildChat(target, {
+      messages: [{ role: 'user', content: 'hi' }],
+      cache_key: 'group:g1',
+    }, false)
+    expect(JSON.parse(relay.init.body as string)).not.toHaveProperty('prompt_cache_key')
+
+    const officialTarget: Target = {
+      ...target,
+      provider: { ...target.provider, base_url: 'https://api.openai.com/v1' },
+    }
+    const officialBuilt = openai.buildChat(officialTarget, {
+      messages: [{ role: 'user', content: 'hi' }],
+      cache_key: 'group:g1',
+    }, false)
+    expect(JSON.parse(officialBuilt.init.body as string).prompt_cache_key).toBe('group:g1')
+
+    const fallback = officialBuilt.onBadRequest?.({
+      code: 'unsupported_parameter',
+      param: 'prompt_cache_key',
+      message: 'Unsupported parameter: prompt_cache_key',
+    })
+    expect(fallback).toBeDefined()
+    expect(JSON.parse(fallback!.init.body as string)).not.toHaveProperty('prompt_cache_key')
+  })
+
+  it('stream=true 默认带 stream_options.include_usage，上游不支持时 onBadRequest 自动移除', () => {
+    const built = openai.buildChat(target, { messages: [{ role: 'user', content: 'hi' }] }, true)
+    expect(JSON.parse(built.init.body as string).stream_options).toEqual({ include_usage: true })
+
+    const fallback = built.onBadRequest?.({
+      code: 'invalid_request_error',
+      param: 'stream_options',
+      message: 'Unknown field stream_options',
+    })
+    expect(fallback).toBeDefined()
+    expect(JSON.parse(fallback!.init.body as string)).not.toHaveProperty('stream_options')
   })
 })

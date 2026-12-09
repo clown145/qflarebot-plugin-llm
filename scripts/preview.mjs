@@ -101,7 +101,8 @@ export async function createBridge() {
           plugin: { name: 'llm', version: '0.1.0' },
           service: { name: 'llm', contractVersion: 1 },
           protocols: [
-            { id: 'openai', label: 'OpenAI 兼容', capabilities: ['tools', 'json'], default_base_url: 'https://api.openai.com/v1', base_url_hint: '以 /v1 结尾，例如 https://api.deepseek.com/v1' },
+            { id: 'openai', label: 'OpenAI 兼容（Chat Completions）', capabilities: ['tools', 'json'], default_base_url: 'https://api.openai.com/v1', base_url_hint: '以 /v1 结尾，例如 https://api.deepseek.com/v1' },
+            { id: 'openai-responses', label: 'OpenAI Responses', capabilities: ['tools', 'json'], default_base_url: 'https://api.openai.com/v1', base_url_hint: '填写 /v1 或完整的 /v1/responses 地址；中转须支持 Responses API' },
             { id: 'anthropic', label: 'Anthropic Messages', capabilities: ['tools'], default_base_url: 'https://api.anthropic.com/v1', base_url_hint: '以 /v1 结尾，例如 https://api.anthropic.com/v1' }
           ],
           limits: { timeout_min: 1000, timeout_max: 28000, call_timeout_max: 20000, max_retries: 2, max_tokens_max: 131072, body_max_bytes: 262144, response_max_bytes: 2097152, stream_max_bytes: 8388608 }

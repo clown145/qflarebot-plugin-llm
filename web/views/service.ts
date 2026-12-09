@@ -11,7 +11,7 @@ import { timeoutHint, timeoutLimits } from '../limits.js'
 import { catalogProviderFor, loadModelCatalog } from '../modelCatalog.js'
 import { openModelDialog } from '../modelDialog.js'
 import { setPending } from '../pending.js'
-import { aliasBase, isProviderDraftDirty, providerFingerprint, uniqueProviderId } from '../providerDraft.js'
+import { aliasBase, isProviderDraftDirty, PROTOCOL_LABELS, providerFingerprint, uniqueProviderId } from '../providerDraft.js'
 import { pickProviderPreset } from '../providerTemplateDialog.js'
 import { rebaseProviderDraft, sameValue } from '../rebase.js'
 import { takeDroppedSecrets, updateConfig } from '../save.js'
@@ -269,7 +269,7 @@ function protocolMeta(id: ProtocolId): ProtocolMeta | undefined {
 }
 
 function protocolLabel(id: ProtocolId): string {
-  return protocolMeta(id)?.label ?? (id === 'anthropic' ? 'Anthropic' : id === 'gemini' ? 'Google Gemini' : 'OpenAI 兼容')
+  return protocolMeta(id)?.label ?? PROTOCOL_LABELS[id]
 }
 
 function providerInput(provider: ProviderDraft): PublicProviderInput {
@@ -1032,11 +1032,9 @@ function buildProviderCard(): HTMLElement {
   save.disabled = !draftDirty()
 
   const name = h('input', { value: draft.name, placeholder: '显示名称', attrs: { maxlength: '60' } })
-  const protocol = h('select')
-  for (const item of state.meta?.protocols ?? [
-    { id: 'openai' as const, label: 'OpenAI 兼容', capabilities: [], default_base_url: '', base_url_hint: '' },
-    { id: 'anthropic' as const, label: 'Anthropic Messages', capabilities: [], default_base_url: '', base_url_hint: '' },
-  ]) {
+  const protocol = h('select', { attrs: { id: 'provider-protocol' } })
+  const protocols = state.meta?.protocols
+  for (const item of protocols?.length ? protocols : Object.entries(PROTOCOL_LABELS).map(([id, label]) => ({ id, label }))) {
     protocol.append(h('option', { value: item.id, text: item.label, selected: item.id === draft.protocol }))
   }
   const baseUrl = h('input', { attrs: { id: 'provider-base-url' }, value: draft.base_url, placeholder: 'https://api.example.com/v1' })
@@ -1273,7 +1271,7 @@ function buildProviderCard(): HTMLElement {
       'div',
       { class: 'grid grid-3' },
       field('显示名称', name),
-      field('协议', protocol),
+      field('协议', protocol, '切换协议后请重新填写 API Key。'),
       field('超时（毫秒）', timeout, `留空用默认值（${limits.defaultMs}）；${timeoutHint(limits)}`),
     ),
     h('div', { class: 'field provider-url' }, h('label', { text: '接口地址', attrs: { for: 'provider-base-url' } }), baseUrl, baseHint),

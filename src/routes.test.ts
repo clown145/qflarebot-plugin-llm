@@ -79,7 +79,7 @@ describe('页面与元信息', () => {
   it('/api/meta 返回协议与限制', async () => {
     const response = await call('/api/meta', 'GET')
     const body = (await response.json()) as { protocols: Array<{ id: string }>; limits: { timeout_max: number } }
-    expect(body.protocols.map((item) => item.id)).toEqual(['openai', 'anthropic', 'gemini'])
+    expect(body.protocols.map((item) => item.id)).toEqual(['openai', 'openai-responses', 'anthropic', 'gemini'])
     expect(body.limits.timeout_max).toBe(28000)
   })
 })
@@ -243,6 +243,34 @@ describe('配置损坏', () => {
 })
 
 describe('测试与模型发现', () => {
+  it('Responses 协议可保存、测试并从完整端点拉取模型', async () => {
+    const ctx = await seeded()
+    const provider = {
+      id: 'p', name: 'P', protocol: 'openai-responses', base_url: 'https://api.test/v1/responses?tenant=1',
+      api_key: 'new-test-key', enabled: true,
+    }
+    const save = await call('/api/config', 'PUT', { ctx, body: { version: 1, config: { ...sample(), providers: [provider] } } })
+    expect(save.status).toBe(200)
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer new-test-key')
+      if (url === 'https://api.test/v1/models?tenant=1') return Response.json({ data: [{ id: 'm' }] })
+      expect(url).toBe('https://api.test/v1/responses?tenant=1')
+      const body = JSON.parse(String(init?.body))
+      expect(body).toMatchObject({ max_output_tokens: 16, store: false, input: [{ role: 'user', content: 'ping' }] })
+      expect(body).not.toHaveProperty('max_tokens')
+      expect(body).not.toHaveProperty('temperature')
+      return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'pong' }] }] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const test = await call('/api/test', 'POST', { ctx, body: { target: { alias: 'chat' } } })
+    expect(await test.json()).toMatchObject({ result: { ok: true, text: 'pong' } })
+    const { api_key: _, ...publicProvider } = provider
+    const models = await call('/api/upstream-models', 'POST', { ctx, body: { provider: publicProvider } })
+    expect(await models.json()).toMatchObject({ ok: true, models: ['m'] })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it('/api/test 用草稿配置发起一次极小调用', async () => {
     const ctx = await seeded()
     vi.stubGlobal('fetch', vi.fn(async () =>

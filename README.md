@@ -6,15 +6,15 @@ QFlareBot 的 LLM 接口插件：提供供应商与模型配置页，并通过 `
 
 ## 功能
 
-- 管理多个 LLM 供应商，支持 OpenAI 兼容接口、Anthropic Messages 与 Google Gemini。
+- 管理多个 LLM 供应商，支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Gemini。
 - 模型别名映射到供应商与上游模型。
 - 模型元数据：上下文窗口、输出上限和图片/音频/工具/推理等能力，可从 models.dev 自动填充，也可手动维护。
 - 提供 `chat`、`stream`、`listModels`、`resolve`、`ping` 接口。
 - 工具定义与工具调用结果透传，由调用方执行工具。
-- 多模态输入：文本、图片（三个协议）、音频（OpenAI 兼容 / Gemini）、文件（Anthropic / Gemini）。
+- 多模态输入：文本、图片、音频（OpenAI Chat Completions / Gemini）、文件（OpenAI Responses / Anthropic / Gemini），实际能力取决于模型。
 - 推理内容透传：DeepSeek `reasoning_content` 与 Anthropic thinking block 通过 `reasoning` / `reasoning_delta` 返回。
-- 思考签名往返：Gemini 的 `thought_signatures`（part 签名）与 Anthropic 的 `reasoning_signatures`（thinking / redacted_thinking block），多轮工具调用必须原样回传，插件负责解析与回填。
-- 思考等级：按模型配置推理深度（很浅/浅/中/深），自动换算成 OpenAI `reasoning_effort`、Anthropic `budget_tokens`、Gemini `thinkingBudget`/`thinkingLevel`。
+- 思考签名往返：Gemini 使用 `thought_signatures`；Anthropic 和 OpenAI Responses 使用 `reasoning_signatures`。多轮工具调用时请原样回传。
+- 思考等级：按模型配置推理深度（很浅/浅/中/深），自动换算为各协议的字段。
 - 独立的配置页面，支持供应商/模型增删改、启停、连通性测试、拉取上游模型、导入导出。
 - API Key 仅保存在插件 KV 中，页面不回显；导出文件不包含 Key 和任何可能带密钥的请求头。
 
@@ -47,6 +47,8 @@ QFlareBot 的 LLM 接口插件：提供供应商与模型配置页，并通过 `
 调用方使用模型别名，不直接依赖供应商或上游模型名。
 
 供应商、模型添加/编辑和默认设置需要点击保存；关闭有修改的模型弹窗会提示继续编辑或放弃修改。模型启停、删除和默认模型切换立即保存。保存失败保留输入，可直接重试。已有供应商的连接表单默认折叠，展开“编辑连接”即可修改。
+
+使用 Responses 时，可选择「OpenAI Responses」模板，或在已有供应商的「编辑连接 → 协议」里选择「OpenAI Responses」。官方地址填 `https://api.openai.com/v1`；中转需要提供 `/responses`。切换已有供应商的协议后请重新填写 API Key；该供应商下的模型别名可以继续使用。
 
 概览的快速测试使用已保存配置；供应商页的测试使用当前供应商草稿，结果中会显示配置来源、接口地址和模型。
 
@@ -140,11 +142,12 @@ https://[2606:4700::6810:85e5]/v1
 留空 = 不干预，交给上游模型的默认行为。
 
 四个等级：**很浅 / 浅 / 中 / 深**。之所以给语义等级而不是让用户填 token 数，
-是因为三个协议的表达方式完全不同，而且同一协议还随模型世代变化：
+是因为各协议的表达方式不同，而且同一协议还随模型世代变化：
 
 | 协议 | 实际发出的字段 | 换算 |
 | --- | --- | --- |
 | OpenAI 兼容 | `reasoning_effort` | 等级名原样透传 |
+| OpenAI Responses | `reasoning.effort` | 等级名原样透传，支持的等级取决于模型 |
 | Anthropic | `thinking: { type: 'enabled', budget_tokens }` | 很浅不发字段；浅/中/深 = 1024/4096/8192 |
 | Gemini 2.5 | `generationConfig.thinkingConfig.thinkingBudget` | 很浅=0（关闭）、浅/中/深 = 1024/4096/8192 |
 | Gemini 3.x | `generationConfig.thinkingConfig.thinkingLevel` | `MINIMAL` / `LOW` / `MEDIUM` / `HIGH` |
@@ -157,7 +160,7 @@ https://[2606:4700::6810:85e5]/v1
 - **Gemini 的 `maxOutputTokens` 必须大于 `thinkingBudget`**：插件会把 `maxOutputTokens` 抬到「预算 + 1024」，并按模型的 `max_output_tokens` 压回；压不下就把思考降成关闭（`thinkingBudget: 0`）。
 - **Gemini 2.5 Pro 不接受 `thinkingBudget: 0`**（只收 128–32768 或 -1），所以「很浅」在 Pro 上会发 128；2.5 Flash 系列仍然是 0（关闭思考）。
 - **不是所有模型都支持**。不支持的上游有的静默忽略、有的报错。模型能力里勾了「推理」不代表上游一定认，配之前建议先在「概览」里测一次。
-- 思考内容本身仍然通过 `reasoning` / `reasoning_delta` 返回；Anthropic 的思考 block **回传**走独立的 `reasoning_signatures`（正文与签名必须成对，纯文本装不下签名，见下文「Anthropic 思考签名」）。
+- 上游返回的思考内容或推理摘要通过 `reasoning` / `reasoning_delta` 提供。Anthropic 的思考 block 和 Responses 的加密推理项通过 `reasoning_signatures` 回传。
 
 ## 服务接口
 
@@ -278,7 +281,7 @@ if (result.tool_calls?.length) {
 - 回传时按 `tool_call_id` → `tool_name` → `tool_call_index` 的顺序匹配 functionCall part，文本签名按 `part_index` 贴回（越界时退回最后一个文本 part）。
 - 并行工具调用时上游只在**第一个** `functionCall` part 上给签名，插件如实反映，回传时也只需要那一个。
 - 流式调用同样可用：每个签名通过 `thought_signature` 事件透出（携带同样的定位字段），`done.result.thought_signatures` 里是汇总后的完整数组。
-- 其他协议（OpenAI 兼容、Anthropic）不产生也不需要这个字段，传了会被忽略。
+- 其他协议不产生也不需要这个字段，传了会被忽略。
 - 调用方如果只存 `text` 和 `tool_calls` 而不存签名，Gemini 多轮工具调用会失败——这是接入 Gemini 时最容易漏的一步。
 
 ### Anthropic 思考签名（同样必须回传）
@@ -330,6 +333,10 @@ if (result.tool_calls?.length) {
 - 有思考时 `temperature` 只能是 1、`top_p` 只能是 0.95–1：不合法的值会被插件**丢弃**
   （等价于用上游默认值 1），不会原样发出去吃 400。
 
+### OpenAI Responses 的推理上下文
+
+Responses 请求使用 `store: false`。上游返回的加密推理项以 `block_type: 'responses_reasoning'` 放进 `result.reasoning_signatures`。工具循环里，把这个数组和 `tool_calls` 一起原样放回 assistant 消息；插件会在下一次请求中按 `call_id` 配对工具结果并回放推理项。流式调用从 `done.result.reasoning_signatures` 读取完整数组。`reasoning` 只有可展示的推理摘要。
+
 ### 多模态输入
 
 `content` 可以是字符串，也可以是内容片段数组：
@@ -347,12 +354,12 @@ await llm.chat({
 })
 ```
 
-| 片段 | OpenAI 兼容 | Anthropic | Gemini |
-| --- | --- | --- | --- |
-| `text` | ✅ | ✅ | ✅ |
-| `image`（`url` 或 `data` + `media_type`） | ✅ | ✅ | ✅（图片走 `inline_data` / `file_data`） |
-| `audio`（`data` + `format`） | ✅ | ❌ 抛 `unsupported` | ✅ |
-| `file`（`url` 或 `data` + `media_type`） | ❌ 抛 `unsupported` | ✅ | ✅ |
+| 片段 | OpenAI Chat Completions | OpenAI Responses | Anthropic | Gemini |
+| --- | --- | --- | --- | --- |
+| `text` | ✅ | ✅ | ✅ | ✅ |
+| `image`（`url` 或 `data` + `media_type`） | ✅ | ✅ | ✅ | ✅（图片走 `inline_data` / `file_data`） |
+| `audio`（`data` + `format`） | ✅ | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` | ✅ |
+| `file`（`url` 或 `data` + `media_type`） | ❌ 抛 `unsupported` | ✅ | ✅ | ✅ |
 
 片段数组里的 `text` 片段会拼成 `ChatResult.text`，其余片段只影响请求。
 
@@ -413,24 +420,29 @@ if (result.tool_calls?.length) {
 
 | 协议 | 说明 | 工具调用 | JSON 输出 | 多模态 |
 | --- | --- | --- | --- | --- |
-| `openai` | OpenAI Chat Completions 兼容接口，包括 DeepSeek、Moonshot、智谱、Qwen、SiliconFlow、OpenRouter 等 | 支持 | 支持 | 图片、音频 |
+| `openai` | OpenAI 官方 Chat Completions 与兼容接口，包括 DeepSeek、Moonshot、智谱、Qwen、SiliconFlow、OpenRouter 等 | 取决于模型 | 取决于模型 | 图片、音频（取决于模型） |
+| `openai-responses` | OpenAI 官方 Responses API 与兼容网关 | 取决于模型 | 取决于模型 | 图片、文件（取决于模型） |
 | `anthropic` | Anthropic Messages | 支持 | 不支持 | 图片、文件 |
 | `gemini` | Google Gemini 原生 generateContent（generativelanguage 或兼容网关） | 支持 | 支持 | 图片、音频、文件 |
 
 `base_url` 填写到 `/v1`（OpenAI/Anthropic）或 `/v1beta`（Gemini）层级，适配器会拼接端点；已包含具体端点的地址也可识别。
 
+OpenAI 官方地址 `https://api.openai.com/v1` 会把插件的 `max_tokens` 转成 `max_completion_tokens`；兼容网关默认沿用 `max_tokens`，收到上游明确要求换字段的 HTTP 400 时会保留原上限并重发一次。官方模型若明确拒绝 `temperature` 或 `top_p`，插件会去掉被拒绝的字段，使用上游默认值。
+
+选择 Responses 时，`max_tokens` 会转成 `max_output_tokens`，最低为 16，且不支持 `stop`。切换协议时，完整的 `/chat/completions` 或 `/responses` 地址会按选中的协议转换；刷新上游模型仍使用 `/models`。
+
 Gemini 出站请求使用 REST 的 camelCase 字段（如 `functionCall`、`functionResponse`、`functionDeclarations`），响应仍兼容 snake_case。部分兼容网关无法将 `function_call` 与 `functionResponse` 配对，会丢掉工具结果并报 `Requests ending with a model turn are not supported`；升级 LLM 插件即可修正请求格式，无需迁移 Agent 历史。
 
-配置页内置的供应商模板有 OpenAI、Anthropic、Google Gemini、DeepSeek、OpenRouter、Moonshot、智谱 GLM、阿里云百炼、硅基流动，以及两个「自定义」模板。Ollama 等其它服务用「自定义 OpenAI 兼容」填地址即可。
+配置页内置的供应商模板有 OpenAI、OpenAI Responses、Anthropic、Google Gemini、DeepSeek、OpenRouter、Moonshot、智谱 GLM、阿里云百炼、硅基流动，以及两个「自定义」模板。Ollama 等其它服务用「自定义 OpenAI 兼容」填地址即可。
 
-原生 Azure OpenAI 和 OpenAI Responses 尚未实现，可通过新增协议适配器扩展。
+原生 Azure OpenAI 尚未实现。
 
 ## 限制
 
 - 配置项 `request_timeout_ms` 允许填 1000–28000（兼容老配置里存的 25000/28000），默认 15000。
 - 单次调用实际生效的上限是 **20 秒**（`call_timeout_max`）：一次 QQ 事件里所有插件合计只有 30 秒，框架 25 秒就告警，28 秒会把预算吃光。填得再大也会被压到 20 秒。
 - 调用方传的 `timeout_ms` 同样受这个上限约束，压不到 20 秒以上。
-- 一次调用使用一次 `fetch`，重试额外计算；重试只对 429、5xx 与网络错误。
+- 429、5xx 与网络错误使用配置中的重试次数；OpenAI 对明确的参数不兼容可修正请求再发，仍共用本次调用的超时。
 - 请求体上限 256 KB（按字节算）。非流式响应体上限 2 MB；流式累计文本/工具参数上限 8 MB；管理页拉模型列表上限 2 MB。
 - SSE 增量解析，限制单行缓冲。
 - 热路径只读取一次配置 KV，不写入 KV 或 D1。
@@ -493,7 +505,7 @@ src/
   modelMetadata.ts      models.dev 元数据到模型配置的映射
   http.ts               JSON 响应、请求体限制、超时、脱敏
   sse.ts                SSE 增量解析
-  protocols/            OpenAI / Anthropic / Gemini 适配器、思考等级翻译与注册表
+  protocols/            Chat Completions / Responses / Anthropic / Gemini 适配器、思考等级翻译与注册表
   routes.ts             管理页 API
   page.generated.ts     由 build-page.mjs 生成的页面，请勿手动修改
 web/                    配置页源码（TypeScript + DOM，build-page.mjs 打成单文件）

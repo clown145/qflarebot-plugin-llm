@@ -3,17 +3,21 @@ import { asNumber, isRecord } from '../json.js'
 
 /** 去掉尾部斜杠；如果用户已经写到了具体端点，就不再重复拼。`?` 与 `#` 之后的部分原样保留 */
 export function endpointUrl(baseUrl: string, endpoint: string): string {
-  const base = baseUrl.trim().replace(/\/+$/, '')
-  if (base.endsWith(endpoint)) return base
-  // 与 modelsUrl 一致：fragment（#）同 query（?）一样不属于路径，端点要拼在它前面
+  const base = baseUrl.trim()
+  // 查询串本身可能以 /responses 或 /chat/completions 结尾，只检查路径。
   const split = base.search(/[?#]/)
-  if (split >= 0) {
-    const path = base.slice(0, split).replace(/\/+$/, '')
-    const suffix = base.slice(split)
-    if (path.endsWith(endpoint)) return base
-    return `${path}${endpoint}${suffix}`
-  }
-  return `${base}${endpoint}`
+  const path = (split < 0 ? base : base.slice(0, split)).replace(/\/+$/, '')
+  const suffix = split < 0 ? '' : base.slice(split)
+  return `${path.endsWith(endpoint) ? path : path + endpoint}${suffix}`
+}
+
+/** 切换两种 OpenAI 协议时，完整端点地址也能继续使用。 */
+export function openAIEndpointUrl(baseUrl: string, endpoint: '/chat/completions' | '/responses'): string {
+  const base = baseUrl.trim()
+  const split = base.search(/[?#]/)
+  const path = split < 0 ? base : base.slice(0, split)
+  const suffix = split < 0 ? '' : base.slice(split)
+  return endpointUrl(path.replace(/\/(?:chat\/completions|responses)\/*$/, '') + suffix, endpoint)
 }
 
 /** 非文本片段的 url：`data` + `media_type` 拼成 data URI；只有 url 时原样返回 */
@@ -49,7 +53,7 @@ export function modelsUrl(baseUrl: string): string {
   let path = splitAt >= 0 ? trimmed.slice(0, splitAt) : trimmed
   const suffix = splitAt >= 0 ? trimmed.slice(splitAt) : ''
   path = path.replace(/\/+$/, '')
-  for (const endpoint of ['/chat/completions', '/messages']) {
+  for (const endpoint of ['/chat/completions', '/responses', '/messages']) {
     if (path.endsWith(endpoint)) {
       path = path.slice(0, -endpoint.length)
       break
@@ -64,20 +68,35 @@ export function openAIUsage(raw: unknown): Usage | undefined {
   const input = asNumber(raw['prompt_tokens'])
   const output = asNumber(raw['completion_tokens'])
   const total = asNumber(raw['total_tokens'])
+  const details = isRecord(raw['prompt_tokens_details']) ? raw['prompt_tokens_details'] : undefined
+  // OpenAI / OpenRouter 放在 prompt_tokens_details.cached_tokens，DeepSeek 放在 prompt_cache_hit_tokens
+  const cached =
+    asNumber(details?.['cached_tokens'])
+    ?? asNumber(raw['prompt_cache_hit_tokens'])
+    ?? asNumber(raw['cached_tokens'])
   if (input !== undefined) usage.input_tokens = input
   if (output !== undefined) usage.output_tokens = output
   if (total !== undefined) usage.total_tokens = total
+  if (cached !== undefined) usage.cached_tokens = cached
   return Object.keys(usage).length ? usage : undefined
 }
 
 export function anthropicUsage(raw: unknown): Usage | undefined {
   if (!isRecord(raw)) return undefined
-  const input = asNumber(raw['input_tokens'])
+  const rawInput = asNumber(raw['input_tokens'])
+  const cacheCreation = asNumber(raw['cache_creation_input_tokens'])
+  const cacheRead = asNumber(raw['cache_read_input_tokens'])
   const output = asNumber(raw['output_tokens'])
+  // Anthropic 的 input_tokens 仅含缓存断点后的未缓存部分；总输入必须加上读写缓存的 token，
+  // 才能与 OpenAI / Gemini / Responses 保持同一口径（且保证 cached_tokens <= input_tokens）。
+  const hasInput = rawInput !== undefined || cacheCreation !== undefined || cacheRead !== undefined
+  const input = hasInput ? (rawInput ?? 0) + (cacheCreation ?? 0) + (cacheRead ?? 0) : undefined
   const usage: Usage = {}
   if (input !== undefined) usage.input_tokens = input
   if (output !== undefined) usage.output_tokens = output
   if (input !== undefined || output !== undefined) usage.total_tokens = (input ?? 0) + (output ?? 0)
+  if (cacheRead !== undefined) usage.cached_tokens = cacheRead
+  if (cacheCreation !== undefined) usage.cache_creation_input_tokens = cacheCreation
   return Object.keys(usage).length ? usage : undefined
 }
 
@@ -89,11 +108,15 @@ export function mergeUsage(previous: Usage | undefined, next: Usage | undefined)
   // 信了就会把 {input:2, output:3} 算成 total 3。统一用合并后的 input+output 重算。
   const input = next.input_tokens ?? previous.input_tokens
   const output = next.output_tokens ?? previous.output_tokens
+  const cached = next.cached_tokens ?? previous.cached_tokens
+  const cacheCreation = next.cache_creation_input_tokens ?? previous.cache_creation_input_tokens
   const total = input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : previous.total_tokens
   return {
     ...(input !== undefined ? { input_tokens: input } : {}),
     ...(output !== undefined ? { output_tokens: output } : {}),
     ...(total !== undefined ? { total_tokens: total } : {}),
+    ...(cached !== undefined ? { cached_tokens: cached } : {}),
+    ...(cacheCreation !== undefined ? { cache_creation_input_tokens: cacheCreation } : {}),
   }
 }
 

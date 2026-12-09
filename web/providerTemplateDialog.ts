@@ -1,7 +1,7 @@
 import { dialogShell } from './dialogs.js'
 import { badge, clear, h } from './dom.js'
 import type { ProviderPreset } from './providerDraft.js'
-import { PROVIDER_PRESETS } from './providerDraft.js'
+import { PROTOCOL_LABELS, PROVIDER_PRESETS } from './providerDraft.js'
 
 export function pickProviderPreset(): Promise<ProviderPreset | null> {
   return new Promise((resolve) => {
@@ -33,7 +33,7 @@ export function pickProviderPreset(): Promise<ProviderPreset | null> {
         const button = h(
           'button',
           { class: 'preset', type: 'button' },
-          h('span', { class: 'preset-head' }, h('span', { class: 'preset-name', text: preset.name }), badge(preset.protocol === 'anthropic' ? 'Anthropic' : preset.protocol === 'gemini' ? 'Gemini' : 'OpenAI 兼容', '')),
+          h('span', { class: 'preset-head' }, h('span', { class: 'preset-name', text: preset.name }), badge(PROTOCOL_LABELS[preset.protocol], '')),
           h('span', { class: 'small muted', text: preset.description }),
           h('span', { class: 'preset-url mono small', text: preset.base_url || '创建后填写接口地址' }),
         )

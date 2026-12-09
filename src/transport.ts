@@ -57,20 +57,28 @@ async function backoff(delay: number, options: TransportOptions, state: AbortSta
 /** 非流式：读完 JSON 才返回；重试只发生在拿到响应之前 */
 export async function fetchJson(built: BuiltRequest, options: TransportOptions): Promise<unknown> {
   const deadline = Date.now() + options.timeoutMs
-  for (let attempt = 0; ; attempt += 1) {
+  let current = built
+  let attempt = 0
+  for (;;) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) throw timeout(options)
     const handle = createAbortHandle(remaining, options.signal)
     try {
       const fetchImpl = options.fetch
       // redirect:'manual'：跨域 302 不会带走 x-api-key（Anthropic 唯一凭据）/Authorization；3xx 按上游错误处理
-      const response = await fetchImpl(built.url, { ...built.init, signal: handle.signal, redirect: 'manual' })
+      const response = await fetchImpl(current.url, { ...current.init, signal: handle.signal, redirect: 'manual' })
       if (!response.ok) {
-        const error = await upstreamError(response, options.context)
+        const { error, rejection } = await upstreamError(response, options.context)
+        const corrected = response.status === 400 && !handle.signal.aborted ? current.onBadRequest?.(rejection) : undefined
+        if (corrected) {
+          current = corrected
+          continue
+        }
         if (attempt < options.maxRetries && shouldRetryStatus(response.status) && deadline - Date.now() > 1500) {
           const delay = retryDelay(response.headers.get('retry-after'), attempt, deadline - Date.now())
           logRetry(options, attempt, response.status, delay)
           await backoff(delay, options, handle)
+          attempt += 1
           continue
         }
         throw error
@@ -94,6 +102,7 @@ export async function fetchJson(built: BuiltRequest, options: TransportOptions):
         const delay = retryDelay(null, attempt, deadline - Date.now())
         logRetry(options, attempt, undefined, delay)
         await backoff(delay, options, handle)
+        attempt += 1
         continue
       }
       throw mapped
@@ -109,7 +118,9 @@ export async function openStream(
   options: TransportOptions,
 ): Promise<{ response: Response; handle: AbortHandle }> {
   const deadline = Date.now() + options.timeoutMs
-  for (let attempt = 0; ; attempt += 1) {
+  let current = built
+  let attempt = 0
+  for (;;) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) throw timeout(options)
     const handle = createAbortHandle(remaining, options.signal)
@@ -118,14 +129,20 @@ export async function openStream(
     try {
       const fetchImpl = options.fetch
       // redirect:'manual'：跨域 302 不会带走 x-api-key（Anthropic 唯一凭据）/Authorization；3xx 按上游错误处理
-      const response = await fetchImpl(built.url, { ...built.init, signal: handle.signal, redirect: 'manual' })
+      const response = await fetchImpl(current.url, { ...current.init, signal: handle.signal, redirect: 'manual' })
       if (!response.ok) {
-        const error = await upstreamError(response, options.context)
+        const { error, rejection } = await upstreamError(response, options.context)
+        const corrected = response.status === 400 && !handle.signal.aborted ? current.onBadRequest?.(rejection) : undefined
+        if (corrected) {
+          current = corrected
+          continue
+        }
         if (attempt < options.maxRetries && shouldRetryStatus(response.status) && deadline - Date.now() > 1500) {
           const delay = retryDelay(response.headers.get('retry-after'), attempt, deadline - Date.now())
           logRetry(options, attempt, response.status, delay)
           // 退避期间 handle 仍然活着，取消才会被映射成 aborted 而不是原始 DOMException
           await backoff(delay, options, handle)
+          attempt += 1
           continue
         }
         throw error
@@ -145,6 +162,7 @@ export async function openStream(
         const delay = retryDelay(null, attempt, deadline - Date.now())
         logRetry(options, attempt, undefined, delay)
         await backoff(delay, options, handle)
+        attempt += 1
         continue
       }
       throw mapped

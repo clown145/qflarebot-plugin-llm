@@ -104,9 +104,10 @@ export class LLM implements LLMService {
 
     let parsed: ParsedResponse
     try {
-      parsed = prepared.adapter.parseResponse(json)
+      parsed = prepared.adapter.parseResponse(json, this.upstreamContext(prepared))
     } catch (err) {
-      const error = new LLMError('bad_response', `解析上游响应失败：${errorMessage(err)}`, {
+      const upstream = err instanceof LLMError
+      const error = new LLMError(upstream ? err.code : 'bad_response', upstream ? err.message : `解析上游响应失败：${errorMessage(err)}`, {
         provider: prepared.provider.id,
         alias: prepared.model.alias,
         cause: err,
@@ -239,12 +240,15 @@ export class LLM implements LLMService {
           count(signature.thinking)
           count(signature.signature)
           count(signature.data)
+          count(signature.id)
+          for (const part of signature.summary ?? []) count(part)
           reasoningSignatures.push(signature)
           yield { type: 'reasoning_signature', ...signature }
         } else if (event.type === 'usage') {
           usage = mergeUsage(usage, event.usage)
         } else if (event.type === 'finish') {
           finishReason = event.reason
+          if (event.discardToolCalls) calls.length = 0
         } else if (event.type === 'end') {
           ended = true
         }
@@ -353,10 +357,10 @@ export class LLM implements LLMService {
           })
         : undefined
       const maxTokens = anthropicPlan?.maxTokens ?? geminiPlan?.maxTokens ?? 16
-      // Anthropic 开启思考时 temperature 只接受 1；干脆不发（等价于 1），
-      // 其它协议维持 0（要的是最短的一次往返，不要随机性）。
+      // OpenAI 的部分模型不接受 temperature: 0；让测试连接使用常规聊天的设置。
+      // Anthropic 开启思考时也不指定探测温度，其余情况维持 0。
       const thinkingOn = Boolean(anthropicPlan?.thinking)
-      const temperature = target.provider.protocol === 'anthropic' && thinkingOn ? undefined : 0
+      const temperature = target.provider.protocol === 'openai' || target.provider.protocol === 'openai-responses' || thinkingOn ? undefined : 0
       const result = await this.chat({
         model: alias,
         messages: [{ role: 'user', content: 'ping' }],
@@ -591,6 +595,7 @@ export class LLM implements LLMService {
       ms: result.latency_ms,
       ...(result.finish_reason ? { finish: result.finish_reason } : {}),
       ...(result.usage?.input_tokens !== undefined ? { input_tokens: result.usage.input_tokens } : {}),
+      ...(result.usage?.cached_tokens !== undefined ? { cached_tokens: result.usage.cached_tokens } : {}),
       ...(result.usage?.output_tokens !== undefined ? { output_tokens: result.usage.output_tokens } : {}),
     })
   }

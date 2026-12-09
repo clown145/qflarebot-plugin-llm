@@ -1,5 +1,5 @@
 import { looksLikeSecret } from '../redact.js'
-import { CAPABILITY_VALUES, LIMITS, REASONING_EFFORTS, type ConfigIssue, type StoredConfig } from './types.js'
+import { CAPABILITY_VALUES, LIMITS, REASONING_EFFORTS, isProtocolId, type ConfigIssue, type StoredConfig } from './types.js'
 
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/
 const MODEL_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,39}$/
@@ -251,7 +251,7 @@ export function validateConfig(config: StoredConfig): ConfigIssue[] {
     if (!provider.name.trim()) issues.push(issue('error', `${base}.name`, '必填'))
     else if (provider.name.length > 60) issues.push(issue('error', `${base}.name`, '最多 60 个字符'))
 
-    if (provider.protocol !== 'openai' && provider.protocol !== 'anthropic' && provider.protocol !== 'gemini') {
+    if (!isProtocolId(provider.protocol)) {
       issues.push(issue('error', `${base}.protocol`, '不支持的协议'))
     }
     checkBaseUrl(provider.base_url, `${base}.base_url`, issues, { allowHttp: provider.allow_http === true })
@@ -335,7 +335,7 @@ export function validateConfig(config: StoredConfig): ConfigIssue[] {
         issues.push(
           issue('error', `${base}.reasoning_effort`, `只能是 ${REASONING_EFFORTS.join(' / ')}`),
         )
-      } else if (provider?.protocol === 'openai' && !model.capabilities?.includes('reasoning')) {
+      } else if ((provider?.protocol === 'openai' || provider?.protocol === 'openai-responses') && !model.capabilities?.includes('reasoning')) {
         // 不是硬错误：很多兼容网关不声明 capabilities，但确实认 reasoning_effort。
         // 只提醒一下，避免用户以为「配了就一定有效」
         issues.push(

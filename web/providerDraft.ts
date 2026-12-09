@@ -1,6 +1,13 @@
 import type { ProtocolId } from '../src/config/types.js'
 import type { ProviderDraft } from './types.js'
 
+export const PROTOCOL_LABELS: Record<ProtocolId, string> = {
+  openai: 'OpenAI 兼容（Chat Completions）',
+  'openai-responses': 'OpenAI Responses',
+  anthropic: 'Anthropic Messages',
+  gemini: 'Google Gemini',
+}
+
 export interface ProviderPreset {
   slug: string
   name: string
@@ -17,6 +24,13 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     protocol: 'openai',
     base_url: 'https://api.openai.com/v1',
     description: 'GPT 系列，也可以填兼容 Chat Completions 的中转地址',
+  },
+  {
+    slug: 'openai-responses',
+    name: 'OpenAI Responses',
+    protocol: 'openai-responses',
+    base_url: 'https://api.openai.com/v1',
+    description: 'Responses API，适用于 OpenAI 官方接口或支持 /responses 的中转',
   },
   {
     slug: 'anthropic',

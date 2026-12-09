@@ -106,8 +106,18 @@ function checkReasoningSignature(item: unknown, where: string): void {
     bad(`${where}.part_index 必须是非负整数`)
   }
   const blockType = item['block_type']
+  if (blockType === 'responses_reasoning') {
+    for (const key of ['id', 'data'] as const) {
+      if (typeof item[key] !== 'string' || !item[key]) bad(`${where}.${key} 必填`)
+    }
+    const summary = item['summary']
+    if (summary !== undefined && (!Array.isArray(summary) || summary.some((text) => typeof text !== 'string'))) {
+      bad(`${where}.summary 必须是字符串数组`)
+    }
+    return
+  }
   if (blockType !== 'thinking' && blockType !== 'redacted_thinking') {
-    bad(`${where}.block_type 只能是 thinking / redacted_thinking`)
+    bad(`${where}.block_type 只能是 thinking / redacted_thinking / responses_reasoning`)
   }
   if (blockType === 'redacted_thinking') {
     if (typeof item['data'] !== 'string' || !item['data']) bad(`${where}.data 必填`)
@@ -209,6 +219,7 @@ export function validateChatRequest(request: ChatRequest): void {
       bad('stop 必须是字符串或字符串数组')
     }
   }
+  if (request.cache_key !== undefined && typeof request.cache_key !== 'string') bad('cache_key 必须是字符串')
   if (request.extra_body !== undefined && !isRecord(request.extra_body)) bad('extra_body 必须是对象')
   if (request.json !== undefined && typeof request.json !== 'boolean') bad('json 必须是布尔值')
 }

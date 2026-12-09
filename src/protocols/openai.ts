@@ -3,12 +3,12 @@ import type { ProviderConfig } from '../config/types.js'
 import { LLMError } from '../errors.js'
 import { asArray, asNumber, asString, isRecord } from '../json.js'
 import { readSSE } from '../sse.js'
-import { streamError, type UpstreamContext } from '../upstream.js'
+import { streamError, type UpstreamContext, type UpstreamRejection } from '../upstream.js'
 import * as thinking from './thinking.js'
-import type { BuiltRequest, ParsedResponse, ParsedStreamEvent, ProtocolAdapter, StreamContext, Target } from './types.js'
+import type { BuildHooks, BuiltRequest, ParsedResponse, ParsedStreamEvent, ProtocolAdapter, StreamContext, Target } from './types.js'
 import {
-  endpointUrl,
   modelsUrl,
+  openAIEndpointUrl,
   openAIFinish,
   openAIUsage,
   partUrl,
@@ -138,13 +138,38 @@ function applyHeaders(headers: Record<string, string>, custom: Record<string, st
 
 const MANAGED_HEADERS = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'host', 'content-length', 'content-type'])
 
-function buildChat(target: Target, request: ChatRequest, stream: boolean): BuiltRequest {
-  const headers: Record<string, string> = {
+export function openAIHeaders(provider: ProviderConfig, headers: Record<string, string>): Record<string, string> {
+  applyHeaders(headers, provider.headers)
+  if (provider.api_key) headers['authorization'] = `Bearer ${provider.api_key}`
+  return headers
+}
+
+export function withoutRejectedSampling(
+  params: Record<string, unknown>, rejection: UpstreamRejection, hooks?: BuildHooks,
+): Record<string, unknown> | undefined {
+  const param = rejection.param
+  if ((param !== 'temperature' && param !== 'top_p') || params[param] === undefined) return undefined
+  if (rejection.code !== 'unsupported_parameter'
+    && !(rejection.code === 'unsupported_value' && /only the default/i.test(rejection.message))) return undefined
+  const next = { ...params }
+  delete next[param]
+  hooks?.warn?.('OpenAI 模型不支持设置此采样参数，使用上游默认值', { param })
+  return next
+}
+
+function wantsCompletionTokens({ code, param, message }: UpstreamRejection): boolean {
+  const rejectsLegacy = (code === 'unsupported_parameter' && param === 'max_tokens')
+    || /^Unsupported parameter:\s*['"`]?max_tokens['"`]?\s/i.test(message)
+  return rejectsLegacy && /\buse\s+['"`]?max_completion_tokens['"`]?\s+instead\b/i.test(message)
+}
+
+function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks?: BuildHooks): BuiltRequest {
+  const url = openAIEndpointUrl(target.provider.base_url, '/chat/completions')
+  const official = new URL(url).origin === 'https://api.openai.com'
+  const headers = openAIHeaders(target.provider, {
     'content-type': 'application/json',
     accept: stream ? 'text/event-stream' : 'application/json',
-  }
-  applyHeaders(headers, target.provider.headers)
-  if (target.provider.api_key) headers['authorization'] = `Bearer ${target.provider.api_key}`
+  })
 
   const body: Record<string, unknown> = {
     ...(request.extra_body ?? {}),
@@ -153,7 +178,11 @@ function buildChat(target: Target, request: ChatRequest, stream: boolean): Built
     stream,
   }
   if (request.temperature !== undefined) body['temperature'] = request.temperature
-  if (request.max_tokens !== undefined) body['max_tokens'] = request.max_tokens
+  // 服务契约仍用 max_tokens。官方接口用新字段，兼容网关默认保留旧字段，二者不能同时发送。
+  const tokenField = official || body['max_completion_tokens'] !== undefined ? 'max_completion_tokens' : 'max_tokens'
+  const tokenLimit = request.max_tokens ?? body['max_completion_tokens'] ?? body['max_tokens']
+  delete body[tokenField === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens']
+  if (tokenLimit !== undefined) body[tokenField] = tokenLimit
   if (request.top_p !== undefined) body['top_p'] = request.top_p
   if (request.stop !== undefined) body['stop'] = request.stop
   if (request.json) body['response_format'] = { type: 'json_object' }
@@ -170,11 +199,47 @@ function buildChat(target: Target, request: ChatRequest, stream: boolean): Built
     body['tools'] = mapTools(request.tools)
     if (request.tool_choice) body['tool_choice'] = mapToolChoice(request.tool_choice)
   }
-
-  return {
-    url: endpointUrl(target.provider.base_url, '/chat/completions'),
-    init: { method: 'POST', headers, body: JSON.stringify(body) },
+  // 仅对 OpenAI 官方端点注入 prompt_cache_key，避免严格校验的兼容中转报未知字段 400
+  if (official && request.cache_key && body['prompt_cache_key'] === undefined) {
+    body['prompt_cache_key'] = request.cache_key
   }
+  // 流式模式请求返回最终 usage（含 cached_tokens）；不认 stream_options 的中转在 onBadRequest 降级
+  if (stream && body['stream_options'] === undefined) {
+    body['stream_options'] = { include_usage: true }
+  }
+
+  function build(params: Record<string, unknown>): BuiltRequest {
+    return {
+      url,
+      init: { method: 'POST', headers, body: JSON.stringify(params) },
+      onBadRequest(rejection) {
+        if (params['max_tokens'] !== undefined && wantsCompletionTokens(rejection)) {
+          const { max_tokens, ...rest } = params
+          return build({ ...rest, max_completion_tokens: max_tokens })
+        }
+        if (
+          params['stream_options'] !== undefined
+          && (rejection.param === 'stream_options' || /stream_options|include_usage/i.test(rejection.message))
+        ) {
+          const { stream_options: _dropped, ...rest } = params
+          hooks?.warn?.('上游不支持 stream_options，已移除并重试')
+          return build(rest)
+        }
+        if (
+          params['prompt_cache_key'] !== undefined
+          && (rejection.param === 'prompt_cache_key' || /prompt_cache_key/i.test(rejection.message))
+        ) {
+          const { prompt_cache_key: _dropped, ...rest } = params
+          hooks?.warn?.('上游不支持 prompt_cache_key，已移除并重试')
+          return build(rest)
+        }
+        // 官方推理模型可能拒绝采样设置。只撤掉上游点名拒绝的字段，并记录降级。
+        const next = official ? withoutRejectedSampling(params, rejection, hooks) : undefined
+        return next ? build(next) : undefined
+      },
+    }
+  }
+  return build(body)
 }
 
 function parseResponse(json: unknown): ParsedResponse {
@@ -302,9 +367,7 @@ async function* parseStream(
 }
 
 function buildListModels(provider: ProviderConfig): BuiltRequest {
-  const headers: Record<string, string> = { accept: 'application/json' }
-  applyHeaders(headers, provider.headers)
-  if (provider.api_key) headers['authorization'] = `Bearer ${provider.api_key}`
+  const headers = openAIHeaders(provider, { accept: 'application/json' })
   return { url: modelsUrl(provider.base_url), init: { method: 'GET', headers } }
 }
 
@@ -320,7 +383,7 @@ function parseListModels(json: unknown): string[] {
 
 export const openai: ProtocolAdapter = {
   id: 'openai',
-  label: 'OpenAI 兼容',
+  label: 'OpenAI 兼容（Chat Completions）',
   capabilities: ['tools', 'json'],
   defaultBaseUrl: 'https://api.openai.com/v1',
   baseUrlHint: '以 /v1 结尾，例如 https://api.deepseek.com/v1',

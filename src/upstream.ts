@@ -12,6 +12,13 @@ export interface UpstreamContext {
   timeoutMs: number
 }
 
+/** 只在请求适配层使用；原始上游消息不写入日志或对外错误。 */
+export interface UpstreamRejection {
+  code: unknown
+  param: unknown
+  message: string
+}
+
 function codeFor(status: number): LLMErrorCode {
   if (status === 401 || status === 403) return 'auth'
   if (status === 429) return 'rate_limit'
@@ -39,7 +46,9 @@ function messageFrom(body: unknown): string {
 }
 
 /** 把上游错误压成短消息；detail 里已经脱敏，日志和返回值都不会带 key */
-export async function upstreamError(response: Response, ctx: UpstreamContext): Promise<LLMError> {
+export async function upstreamError(
+  response: Response, ctx: UpstreamContext,
+): Promise<{ error: LLMError; rejection: UpstreamRejection }> {
   let text = ''
   try {
     text = await readTextLimited(response, 8192)
@@ -59,12 +68,14 @@ export async function upstreamError(response: Response, ctx: UpstreamContext): P
   const detail = safeDetail(message, secretList(ctx), 400)
   const code = codeFor(response.status)
   const prefix = code === 'auth' ? '认证失败' : code === 'rate_limit' ? '被上游限流' : '上游返回错误'
-  return new LLMError(code, `${prefix}（HTTP ${response.status}）${detail ? `：${detail}` : ''}${hintFor(response.status)}`, {
+  const error = new LLMError(code, `${prefix}（HTTP ${response.status}）${detail ? `：${detail}` : ''}${hintFor(response.status)}`, {
     provider: ctx.provider,
     alias: ctx.alias,
     status: response.status,
     ...(detail ? { detail } : {}),
   })
+  const record = isRecord(body) ? (isRecord(body['error']) ? body['error'] : body) : undefined
+  return { error, rejection: { code: record?.['code'], param: record?.['param'], message } }
 }
 
 /**

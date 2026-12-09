@@ -57,6 +57,84 @@ async function drain(stream: AsyncIterable<unknown>): Promise<void> {
   for await (const event of stream) void event
 }
 
+describe('OpenAI 参数兼容', () => {
+  const request: ChatRequest = { messages: [{ role: 'user', content: 'hi' }] }
+  const rejectedMaxTokens = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."
+  const chatOK = () => jsonResponse({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
+
+  it.each([false, true])('网关明确拒绝 max_tokens 时保留上限重发：stream=%s', async (stream) => {
+    const value = config()
+    value.max_retries = 0
+    value.models[0]!.max_tokens = 2048
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: { message: rejectedMaxTokens } }, 400))
+      .mockResolvedValueOnce(stream
+        ? sseResponse(['data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'])
+        : chatOK())
+    const llm = client(fetchMock, value)
+
+    if (stream) {
+      const events: StreamEvent[] = []
+      for await (const event of llm.stream(request)) events.push(event)
+      expect(events).toEqual([
+        { type: 'text_delta', text: 'ok' },
+        { type: 'done', result: expect.objectContaining({ text: 'ok', finish_reason: 'stop' }) },
+      ])
+    } else {
+      expect((await llm.chat(request)).text).toBe('ok')
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const [first, second] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+    expect(first).toMatchObject({ max_tokens: 2048, stream })
+    expect(first).not.toHaveProperty('max_completion_tokens')
+    const { max_tokens, ...unchanged } = first
+    expect(second).toEqual({ ...unchanged, max_completion_tokens: max_tokens })
+    expect(fetchMock.mock.calls[1]![0]).toBe(fetchMock.mock.calls[0]![0])
+  })
+
+  it.each([
+    ['输出上限本身无效', 'max_tokens must be at most 512', 1],
+    ['换字段后上游仍报同样的错', rejectedMaxTokens, 2],
+  ])('%s 时不继续重发', async (_label, message, attempts) => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ error: { message } }, 400))
+    await expect(client(fetchMock).chat({ ...request, max_tokens: 2048 }))
+      .rejects.toMatchObject({ code: 'bad_request', status: 400, detail: message })
+    expect(fetchMock).toHaveBeenCalledTimes(attempts)
+  })
+
+  it('官方模型明确拒绝自定义温度时使用默认值，仍保留输出上限', async () => {
+    const value = config()
+    value.providers[0]!.base_url = 'https://api.openai.com/v1'
+    value.models[0]!.temperature = 0.3
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: {
+        code: 'unsupported_value', param: 'temperature',
+        message: "Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported.",
+      } }, 400))
+      .mockResolvedValueOnce(chatOK())
+    expect((await client(fetchMock, value).chat({ ...request, max_tokens: 512 })).text).toBe('ok')
+    const [first, second] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+    expect(first).toMatchObject({ temperature: 0.3, max_completion_tokens: 512 })
+    expect(second).toMatchObject({ max_completion_tokens: 512 })
+    expect(second).not.toHaveProperty('temperature')
+  })
+
+  it('官方连接测试使用新字段且不强制设置温度', async () => {
+    const value = config()
+    value.providers[0]!.base_url = 'https://api.openai.com/v1/chat/completions'
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const body = JSON.parse(String(init?.body))
+      if (url !== 'https://api.openai.com/v1/chat/completions'
+        || body.max_completion_tokens !== 16 || 'max_tokens' in body || 'temperature' in body) {
+        return jsonResponse({ error: { message: 'unexpected probe' } }, 400)
+      }
+      return chatOK()
+    })
+    await expect(client(fetchMock, value).ping()).resolves.toMatchObject({ ok: true, text: 'ok' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('LLM.chat', () => {
   it('非流式调用返回文本与用量', async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({
@@ -661,5 +739,47 @@ describe('setDefaultModel 不覆盖并发保存（P2-17）', () => {
     }
     const llm = new LLM({ store, logger })
     await expect(llm.setDefaultModel('fast')).rejects.toMatchObject({ code: 'config', message: CONFIG_READ_FAILED })
+  })
+})
+
+describe('Anthropic cache_control 兼容降级（端到端）', () => {
+  it('老中转 400 拒绝 cache_control 时自动剥离重试并成功返回', async () => {
+    const cfg = config()
+    cfg.providers = [
+      { id: 'ant', name: 'Ant', protocol: 'anthropic', base_url: 'https://relay.test/v1', api_key: 'sk-ant', enabled: true },
+    ]
+    cfg.models = [{ alias: 'claude', provider: 'ant', model: 'claude-sonnet', enabled: true }]
+    cfg.default_model = 'claude'
+    cfg.max_retries = 0
+
+    const bodies: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+      const parsed = JSON.parse(init!.body as string) as Record<string, unknown>
+      bodies.push(parsed)
+      if (bodies.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { type: 'invalid_request_error', message: 'unknown field: cache_control' } }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return Response.json({
+        content: [{ type: 'text', text: '降级成功' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 4 },
+      })
+    })
+
+    const llm = new LLM({ store: fixedStore(cfg), logger, fetch: fetchMock })
+    const result = await llm.chat({
+      model: 'claude',
+      messages: [
+        { role: 'system', content: '你是助手' },
+        { role: 'user', content: '你好' },
+      ],
+    })
+    expect(result.text).toBe('降级成功')
+    expect(bodies).toHaveLength(2)
+    expect(Array.isArray(bodies[0]!['system'])).toBe(true)
+    expect(bodies[1]!['system']).toBe('你是助手')
   })
 })

@@ -1,7 +1,7 @@
 import type { Route, RouteInput } from '@qqbot/sdk'
 import type { ApiError, ConfigGetResponse, ConfigPutResponse, MetaResponse, ModelsResponse, TestResponse } from './apiTypes.js'
 import { hasErrors, LIMITS, mergeSecrets, normalizeProvider, toPublicConfig, validateConfig, checkBaseUrl, droppedSecrets } from './config/index.js'
-import type { ConfigIssue, PublicConfigInput, StoredConfig } from './config/types.js'
+import { isProtocolId, type ConfigIssue, type PublicConfigInput, type StoredConfig } from './config/types.js'
 import { LLMError, errorMessage } from './errors.js'
 import { createAbortHandle, HttpError, json, readJson, readJsonLimited, readTextLimited, safeDetail, urlSecrets } from './http.js'
 import { isRecord } from './json.js'
@@ -62,7 +62,7 @@ function configInput(value: unknown): PublicConfigInput {
 
 function ensureProtocol(provider: Record<string, unknown>, label: string): void {
   const protocol = provider['protocol']
-  if (protocol !== undefined && protocol !== 'openai' && protocol !== 'anthropic' && protocol !== 'gemini') {
+  if (protocol !== undefined && !isProtocolId(protocol)) {
     throw new HttpError(400, `${label}的协议不支持：${String(protocol)}`)
   }
 }

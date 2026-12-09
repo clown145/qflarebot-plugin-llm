@@ -1,6 +1,6 @@
 import type { Capability } from '../contract.js'
-import type { ModelConfig, ProtocolId, ProviderConfig, ReasoningEffort, StoredConfig } from './types.js'
-import { CAPABILITY_VALUES, LIMITS } from './types.js'
+import type { ModelConfig, ProviderConfig, ReasoningEffort, StoredConfig } from './types.js'
+import { CAPABILITY_VALUES, LIMITS, isProtocolId } from './types.js'
 import { DEFAULT_TIMEOUT_MS } from './defaults.js'
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -45,9 +45,7 @@ function reasoningEffort(value: unknown): ReasoningEffort | undefined {
 
 export function normalizeProvider(raw: unknown, index: number): ProviderConfig {
   const item = isRecord(raw) ? raw : {}
-  const protocol: ProtocolId = item['protocol'] === 'anthropic' || item['protocol'] === 'gemini'
-    ? (item['protocol'] as ProtocolId)
-    : 'openai'
+  const protocol = isProtocolId(item['protocol']) ? item['protocol'] : 'openai'
   const id = text(item['id'])
   const baseUrl = text(item['base_url']).replace(/\/+$/, '')
   const apiKey = text(item['api_key'])

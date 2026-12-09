@@ -151,6 +151,11 @@ describe('导入后的 Key 状态', () => {
     }])).toThrow(/协议不支持/)
   })
 
+  it('导入 Responses 供应商时保留明确选择的协议', () => {
+    const config = imported([{ id: 'responses', protocol: 'openai-responses', base_url: 'https://api.openai.com/v1' }])
+    expect(config.providers[0]).toMatchObject({ id: 'responses', protocol: 'openai-responses' })
+  })
+
   it('文件里手写的 api_key 仍会被识别', () => {
     const config = imported([{
       id: 'typed',

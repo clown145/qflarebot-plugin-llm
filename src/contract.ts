@@ -62,7 +62,7 @@ export interface ThoughtSignature {
 }
 
 /**
- * Anthropic 思考签名（`thinking` / `redacted_thinking` block）。
+ * Anthropic 思考签名或 OpenAI Responses 的加密推理项。
  *
  * Anthropic 在多轮工具调用时要求**把上一轮的思考 block 原样回传**，而且必须排在
  * assistant `content` 的最前面；缺了直接 400：
@@ -75,7 +75,7 @@ export interface ThoughtSignature {
  * 一条 `thinking` block = 正文 + 签名，两者必须成对回传；`redacted_thinking`
  * 是上游加密后的思考内容，插件只能原样保留、无法解读。
  *
- * 形状与 `ThoughtSignature` 同构（数组 + part 定位），其他协议不产生也不需要。
+ * Responses 将加密推理项与工具调用一起回放，复用同一字段传递原始上下文。
  */
 export interface ReasoningSignature {
   /**
@@ -85,14 +85,16 @@ export interface ReasoningSignature {
    * 与 Anthropic 对 thinking block 必须打头的要求一致。
    */
   part_index: number
-  /** block 类型：`thinking`（正文 + 签名）/ `redacted_thinking`（加密数据） */
-  block_type: 'thinking' | 'redacted_thinking'
+  block_type: 'thinking' | 'redacted_thinking' | 'responses_reasoning'
   /** `block_type = 'thinking'` 时的思考正文；回传时必须与签名一起原样带上 */
   thinking?: string
   /** `block_type = 'thinking'` 时的签名原文，不要改动 */
   signature?: string
-  /** `block_type = 'redacted_thinking'` 时的加密数据原文，不要改动 */
+  /** 加密数据原文，不要改动 */
   data?: string
+  /** Responses 推理项的原始 id 和摘要，随加密数据一起回传。 */
+  id?: string
+  summary?: string[]
 }
 
 export interface ToolCall {
@@ -127,9 +129,8 @@ export interface ChatMessage {
    */
   thought_signatures?: ThoughtSignature[]
   /**
-   * Anthropic 思考签名集合。调用方原样保存 `ChatResult.reasoning_signatures`，
-   * 下一轮塞回含 `tool_use` 的 assistant 消息，否则多轮工具调用必 400。
-   * 其他协议不产生也不需要这个字段。
+   * Anthropic / OpenAI Responses 的推理上下文。调用方原样保存
+   * `ChatResult.reasoning_signatures`，下一轮随 assistant 的工具调用回传。
    */
   reasoning_signatures?: ReasoningSignature[]
 }
@@ -152,6 +153,7 @@ export interface ChatRequest {
    *
    * 这是**跨协议的公共词汇**，各协议翻译成自己的形状：
    * - OpenAI 兼容 → `reasoning_effort`
+   * - OpenAI Responses → `reasoning.effort`
    * - Anthropic → `thinking.budget_tokens`
    * - Gemini 2.5 → `thinkingConfig.thinkingBudget`；3.x → `thinkingLevel`
    *
@@ -167,6 +169,12 @@ export interface ChatRequest {
    */
   timeout_ms?: number
   signal?: AbortSignal
+  /**
+   * 可选的提示词缓存键（通常为会话 ID）。
+   * 官方 OpenAI / Responses 接口会映射为 `prompt_cache_key` 以提升并发缓存命中率；
+   * 第三方兼容网关不主动发送，避免严格校验的网关报未知字段 400。
+   */
+  cache_key?: string
   /** 透传给上游的额外字段；model/messages/stream 等核心字段不会被覆盖 */
   extra_body?: Record<string, unknown>
 }
@@ -175,6 +183,10 @@ export interface Usage {
   input_tokens?: number
   output_tokens?: number
   total_tokens?: number
+  /** 命中提示词缓存的输入 token 数（各协议统一口径） */
+  cached_tokens?: number
+  /** 本次新写入提示词缓存的输入 token 数（Anthropic cache_creation_input_tokens） */
+  cache_creation_input_tokens?: number
 }
 
 export type FinishReason = 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'other'
@@ -190,8 +202,8 @@ export interface ChatResult {
    */
   thought_signatures?: ThoughtSignature[]
   /**
-   * Anthropic 思考签名集合；需要调用方保存并在下一轮作为
-   * `ChatMessage.reasoning_signatures` 原样回传（仅在开启思考时产生）。
+   * Anthropic / OpenAI Responses 的推理上下文；作为
+   * `ChatMessage.reasoning_signatures` 原样回传。
    */
   reasoning_signatures?: ReasoningSignature[]
   finish_reason?: FinishReason
@@ -210,7 +222,7 @@ export type StreamEvent =
   | { type: 'tool_call_delta'; index: number; id?: string; name?: string; arguments_delta?: string }
   /** Gemini 思考签名；调用方收集后在下一轮作为 `thought_signatures` 回传 */
   | ({ type: 'thought_signature' } & ThoughtSignature)
-  /** Anthropic 思考签名；调用方收集后在下一轮作为 `reasoning_signatures` 回传 */
+  /** Anthropic / OpenAI Responses 的推理上下文；在下一轮作为 `reasoning_signatures` 回传 */
   | ({ type: 'reasoning_signature' } & ReasoningSignature)
   | { type: 'done'; result: ChatResult }
 

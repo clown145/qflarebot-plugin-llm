@@ -43,7 +43,9 @@ describe('anthropic.buildChat', () => {
     const body = JSON.parse(built.init.body as string)
     expect((built.init.headers as Record<string, string>)['x-api-key']).toBe('sk-ant')
     expect((built.init.headers as Record<string, string>)['anthropic-version']).toBe('2023-06-01')
-    expect(body.system).toBe('规则一\n\n规则二')
+    expect(body.system).toEqual([
+      { type: 'text', text: '规则一\n\n规则二', cache_control: { type: 'ephemeral' } },
+    ])
     // 未传 max_tokens 时用兜底值；旧实现的 1024 会静默截断长回答
     expect(body.max_tokens).toBe(4096)
     expect(body.messages).toHaveLength(1)
@@ -159,8 +161,13 @@ describe('anthropic.buildChat', () => {
       name: 'lookup',
       description: '查',
       input_schema: { type: 'object', properties: {} },
+      cache_control: { type: 'ephemeral' },
     })
     expect(body.tool_choice).toEqual({ type: 'any' })
+    expect(body.messages[0]).toEqual({
+      role: 'user',
+      content: [{ type: 'text', text: '查一下', cache_control: { type: 'ephemeral' } }],
+    })
     expect(body.messages[1]).toEqual({
       role: 'assistant',
       content: [
@@ -170,7 +177,7 @@ describe('anthropic.buildChat', () => {
     })
     expect(body.messages[2]).toEqual({
       role: 'user',
-      content: [{ type: 'tool_result', tool_use_id: 'c1', content: '结果' }],
+      content: [{ type: 'tool_result', tool_use_id: 'c1', content: '结果', cache_control: { type: 'ephemeral' } }],
     })
   })
 
@@ -396,7 +403,7 @@ describe('anthropic thinking block 往返（P1-3）', () => {
       ],
     }, false)
     const body = JSON.parse(built.init.body as string)
-    expect(body.messages[1].content).toEqual([{ type: 'text', text: '答' }])
+    expect(body.messages[1].content).toEqual([{ type: 'text', text: '答', cache_control: { type: 'ephemeral' } }])
   })
 
   it('完整往返：解析 → 回传后请求体里仍是同一对 thinking/signature', () => {
@@ -589,5 +596,97 @@ describe('extra_body 的 thinking 预算也要与 max_tokens 自洽', () => {
     expect('thinking' in body).toBe(false)
     expect(body['max_tokens']).toBe(8192)
     expect(warns).toHaveLength(1)
+  })
+})
+
+describe('anthropic 提示词缓存（cache_control 与 usage 统计）', () => {
+  it('多轮对话打满最多 4 个断点：最后一个 tool、system、倒数第 3 条与最后一条消息（绝不打在 thinking 上）', () => {
+    const built = anthropic.buildChat(target, {
+      messages: [
+        { role: 'system', content: '你是助手' },
+        { role: 'user', content: '第一问' },
+        { role: 'assistant', content: '第一答' },
+        { role: 'user', content: '第二问' },
+        {
+          role: 'assistant',
+          content: '第二答',
+          reasoning_signatures: [{ part_index: 0, block_type: 'thinking', thinking: '想', signature: 'sig-1' }],
+        },
+        { role: 'user', content: '第三问' },
+      ],
+      tools: [
+        { name: 't1', parameters: { type: 'object', properties: {} } },
+        { name: 't2', parameters: { type: 'object', properties: {} } },
+      ],
+    }, false)
+    const body = JSON.parse(built.init.body as string)
+    expect(body.tools[0]).not.toHaveProperty('cache_control')
+    expect(body.tools[1].cache_control).toEqual({ type: 'ephemeral' })
+    expect(body.system).toEqual([{ type: 'text', text: '你是助手', cache_control: { type: 'ephemeral' } }])
+    // messages 长度 5：[u1, a1, u2, a2, u3] → 标记 index 2 (u2) 和 index 4 (u3)
+    expect(body.messages[0].content[0]).not.toHaveProperty('cache_control')
+    expect(body.messages[2].content[0].cache_control).toEqual({ type: 'ephemeral' })
+    expect(body.messages[4].content[0].cache_control).toEqual({ type: 'ephemeral' })
+    // thinking 块绝不打 cache_control
+    expect(body.messages[3].content[0]).toEqual({ type: 'thinking', thinking: '想', signature: 'sig-1' })
+  })
+
+  it('上游 400 拒绝 cache_control 时 onBadRequest 自动降级为无缓存普通请求并告警', () => {
+    const warns: string[] = []
+    const built = anthropic.buildChat(target, {
+      messages: [
+        { role: 'system', content: '你是助手' },
+        { role: 'user', content: '第一问' },
+        { role: 'assistant', content: '第一答' },
+        { role: 'user', content: '第二问' },
+      ],
+      tools: [{ name: 't1', parameters: { type: 'object', properties: {} } }],
+    }, false, { warn: (m) => warns.push(m) })
+
+    const fallback = built.onBadRequest?.({
+      code: 'invalid_request_error',
+      param: 'cache_control',
+      message: 'Extra inputs are not permitted: cache_control',
+    })
+    expect(fallback).toBeDefined()
+    expect(warns).toHaveLength(1)
+    const body = JSON.parse(fallback!.init.body as string)
+    expect(body.system).toBe('你是助手')
+    expect(body.tools[0]).not.toHaveProperty('cache_control')
+    expect(body.messages[0].content[0]).not.toHaveProperty('cache_control')
+    expect(body.messages[2].content[0]).not.toHaveProperty('cache_control')
+    // 降级后不再无限重试
+    expect(fallback!.onBadRequest).toBeUndefined()
+  })
+
+  it('parseResponse 与 parseStream 把 cache_read / cache_creation 计入 input_tokens 并透传 cached_tokens', async () => {
+    const parsed = anthropic.parseResponse({
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+      usage: {
+        input_tokens: 100,
+        cache_creation_input_tokens: 200,
+        cache_read_input_tokens: 1700,
+        output_tokens: 50,
+      },
+    })
+    expect(parsed.usage).toEqual({
+      input_tokens: 2000,
+      output_tokens: 50,
+      total_tokens: 2050,
+      cached_tokens: 1700,
+      cache_creation_input_tokens: 200,
+    })
+
+    const streamOut = await events([
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":80,"cache_creation_input_tokens":20,"cache_read_input_tokens":900,"output_tokens":1}}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    const usages = streamOut.filter((e) => e.type === 'usage')
+    expect(usages[0]).toMatchObject({
+      usage: { input_tokens: 1000, cached_tokens: 900, cache_creation_input_tokens: 20 },
+    })
   })
 })

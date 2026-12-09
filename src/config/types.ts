@@ -2,7 +2,12 @@
 
 import type { Capability } from '../contract.js'
 
-export type ProtocolId = 'openai' | 'anthropic' | 'gemini'
+const PROTOCOL_IDS = ['openai', 'openai-responses', 'anthropic', 'gemini'] as const
+export type ProtocolId = typeof PROTOCOL_IDS[number]
+
+export function isProtocolId(value: unknown): value is ProtocolId {
+  return PROTOCOL_IDS.some((protocol) => protocol === value)
+}
 
 export interface ProviderConfig {
   /** 页面生成的稳定标识；模型别名靠它引用供应商 */
@@ -40,11 +45,12 @@ export interface ModelConfig {
    *
    * ## 为什么是「等级」而不是「token 预算」
    *
-   * 三个协议对「想多深」的表达方式完全不同，同一协议内还随模型世代变化：
+   * 各协议对「想多深」的表达方式不同，同一协议内还随模型世代变化：
    *
    * | 协议 | 字段 | 取值 |
    * | --- | --- | --- |
    * | OpenAI 兼容 | `reasoning_effort` | minimal / low / medium / high |
+   * | OpenAI Responses | `reasoning.effort` | minimal / low / medium / high（取决于模型） |
    * | Anthropic | `thinking.budget_tokens` | 具体 token 数（≥1024） |
    * | Gemini 2.5 | `thinkingConfig.thinkingBudget` | 具体 token 数 |
    * | Gemini 3.x | `thinkingConfig.thinkingLevel` | minimal / low / medium / high |
@@ -161,6 +167,7 @@ export const LIMITS = {
 
 export const CAPABILITIES: Record<ProtocolId, Capability[]> = {
   openai: ['text', 'tools', 'json'],
+  'openai-responses': ['text', 'tools', 'json'],
   anthropic: ['text', 'tools'],
   gemini: ['text', 'tools', 'json'],
 }

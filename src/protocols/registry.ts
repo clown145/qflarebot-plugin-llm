@@ -3,10 +3,12 @@ import { LLMError } from '../errors.js'
 import { anthropic } from './anthropic.js'
 import { gemini } from './gemini.js'
 import { openai } from './openai.js'
+import { responses } from './responses.js'
 import type { ProtocolAdapter } from './types.js'
 
 const ADAPTERS: Record<ProtocolId, ProtocolAdapter> = {
   openai,
+  'openai-responses': responses,
   anthropic,
   gemini,
 }

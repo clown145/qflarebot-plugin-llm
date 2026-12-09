@@ -1,6 +1,6 @@
 import type { Capability } from '../src/contract.js'
-import type { ModelConfig, ProtocolId, PublicConfig, PublicConfigInput, PublicProvider, PublicProviderInput, ReasoningEffort } from '../src/config/types.js'
-import { CAPABILITY_VALUES, REASONING_EFFORTS } from '../src/config/types.js'
+import type { ModelConfig, PublicConfig, PublicConfigInput, PublicProvider, PublicProviderInput, ReasoningEffort } from '../src/config/types.js'
+import { CAPABILITY_VALUES, REASONING_EFFORTS, isProtocolId } from '../src/config/types.js'
 import { canReuseSecret } from '../src/config/secrets.js'
 import { DEFAULT_TIMEOUT_MS } from '../src/config/defaults.js'
 
@@ -214,12 +214,10 @@ export function normalizeDraft(value: unknown): AppConfigDraft {
     const p = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
     const apiKey = text(p['api_key'])
     const rawProtocol = p['protocol']
-    if (rawProtocol !== undefined && rawProtocol !== 'openai' && rawProtocol !== 'anthropic' && rawProtocol !== 'gemini') {
+    if (rawProtocol !== undefined && !isProtocolId(rawProtocol)) {
       throw new Error(`第 ${index + 1} 个供应商的协议不支持：${String(rawProtocol)}`)
     }
-    const protocol: ProtocolId = rawProtocol === 'anthropic' || rawProtocol === 'gemini'
-      ? (rawProtocol as ProtocolId)
-      : 'openai'
+    const protocol = rawProtocol ?? 'openai'
     const timeout = numberOrUndefined(p['timeout_ms'])
     const headers = headersOf(p['headers'])
     return {

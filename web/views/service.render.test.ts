@@ -114,6 +114,26 @@ describe('保存不重建 DOM', () => {
     document.body.replaceChildren()
   })
 
+  it('可在编辑连接里选择 Responses，测试和保存都使用该协议', async () => {
+    const root = h('div')
+    document.body.append(root)
+    renderService(root, vi.fn())
+    const protocol = root.querySelector<HTMLSelectElement>('#provider-protocol')!
+    expect(protocol.value).toBe('openai')
+    expect(protocol.querySelector('option[value="openai-responses"]')?.textContent).toBe('OpenAI Responses')
+    protocol.value = 'openai-responses'
+    protocol.dispatchEvent(new Event('change', { bubbles: true }))
+
+    testButton(root).click()
+    await flush()
+    expect(testCalls).toContainEqual(expect.objectContaining({ draft: expect.objectContaining({
+      providers: [expect.objectContaining({ id: 'p1', protocol: 'openai-responses', base_url: 'https://a/v1' })],
+    }) }))
+    saveButton(root).click()
+    await flush()
+    expect(mockState.config['providers']).toMatchObject([{ id: 'p1', protocol: 'openai-responses' }])
+  })
+
   it('保存供应商后：没有触发整块重绘，卡片还是同一个节点', async () => {
     const root = h('div')
     document.body.append(root)

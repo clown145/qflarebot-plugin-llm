@@ -718,6 +718,20 @@ describe('usage 含思考 token', () => {
     expect(parsed.usage).toEqual({ input_tokens: 36, output_tokens: 65, total_tokens: 101 })
     expect(parsed.usage!.input_tokens! + parsed.usage!.output_tokens!).toBe(parsed.usage!.total_tokens)
   })
+
+  it('解析 cachedContentTokenCount / cached_content_token_count 到 cached_tokens', () => {
+    const camel = gemini.parseResponse({
+      candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 30, totalTokenCount: 2030, cachedContentTokenCount: 1600 },
+    })
+    expect(camel.usage).toEqual({ input_tokens: 2000, output_tokens: 30, total_tokens: 2030, cached_tokens: 1600 })
+
+    const snake = gemini.parseResponse({
+      candidates: [{ content: { parts: [{ text: 'ok' }] }, finish_reason: 'STOP' }],
+      usage_metadata: { prompt_token_count: 1000, candidates_token_count: 20, total_token_count: 1020, cached_content_token_count: 800 },
+    })
+    expect(snake.usage?.cached_tokens).toBe(800)
+  })
 })
 
 /**

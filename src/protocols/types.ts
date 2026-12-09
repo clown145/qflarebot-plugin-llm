@@ -1,5 +1,6 @@
 import type { Capability, ChatRequest, FinishReason, ReasoningSignature, ThoughtSignature, ToolCall, Usage } from '../contract.js'
 import type { ModelConfig, ProtocolId, ProviderConfig } from '../config/types.js'
+import type { UpstreamRejection } from '../upstream.js'
 
 export interface Target {
   provider: ProviderConfig
@@ -9,6 +10,8 @@ export interface Target {
 export interface BuiltRequest {
   url: string
   init: RequestInit
+  /** 对明确的 HTTP 400 参数拒绝做协议适配；返回的请求必须移除已被拒绝的参数。 */
+  onBadRequest?(rejection: UpstreamRejection): BuiltRequest | undefined
 }
 
 export interface ParsedResponse {
@@ -38,7 +41,7 @@ export type ParsedStreamEvent =
    */
   | ({ type: 'reasoning_signature' } & ReasoningSignature)
   | { type: 'usage'; usage: Usage }
-  | { type: 'finish'; reason?: FinishReason }
+  | { type: 'finish'; reason?: FinishReason; discardToolCalls?: boolean }
   /** 协议级结束标记（OpenAI [DONE] / Anthropic message_stop），不是连接 EOF。 */
   | { type: 'end' }
 
@@ -67,7 +70,7 @@ export interface ProtocolAdapter {
   readonly defaultBaseUrl: string
   readonly baseUrlHint: string
   buildChat(target: Target, request: ChatRequest, stream: boolean, hooks?: BuildHooks): BuiltRequest
-  parseResponse(json: unknown): ParsedResponse
+  parseResponse(json: unknown, ctx?: StreamContext): ParsedResponse
   /** `ctx` 可选，用于给流内 error 事件脱敏；不传时退化为不做精确值替换 */
   parseStream(body: ReadableStream<Uint8Array>, ctx?: StreamContext): AsyncGenerator<ParsedStreamEvent>
   buildListModels(provider: ProviderConfig): BuiltRequest

@@ -3,7 +3,7 @@ import type { ProviderConfig } from '../config/types.js'
 import { LLMError } from '../errors.js'
 import { asArray, asNumber, asString, isRecord } from '../json.js'
 import { readSSE } from '../sse.js'
-import { streamError, type UpstreamContext } from '../upstream.js'
+import { streamError, type UpstreamContext, type UpstreamRejection } from '../upstream.js'
 import type { BuildHooks, BuiltRequest, ParsedResponse, ParsedStreamEvent, ProtocolAdapter, StreamContext, Target } from './types.js'
 import {
   anthropicFinish,
@@ -20,20 +20,28 @@ const VERSION = '2023-06-01'
 
 /** 未传 max_tokens 时的兜底值：Anthropic 必填，太小会静默截断长回答 */
 const DEFAULT_MAX_TOKENS = 4096
+const EPHEMERAL_CACHE = { type: 'ephemeral' } as const
+
+interface CacheControl {
+  type: 'ephemeral'
+}
 
 interface TextBlock {
   type: 'text'
   text: string
+  cache_control?: CacheControl
 }
 
 interface ImageBlock {
   type: 'image'
   source: Record<string, unknown>
+  cache_control?: CacheControl
 }
 
 interface DocumentBlock {
   type: 'document'
   source: Record<string, unknown>
+  cache_control?: CacheControl
 }
 
 interface ToolUseBlock {
@@ -41,6 +49,7 @@ interface ToolUseBlock {
   id: string
   name: string
   input: Record<string, unknown>
+  cache_control?: CacheControl
 }
 
 /**
@@ -62,6 +71,7 @@ interface ToolResultBlock {
   tool_use_id: string
   content: string | Array<Record<string, unknown>>
   is_error?: boolean
+  cache_control?: CacheControl
 }
 
 type Block = TextBlock | ImageBlock | DocumentBlock | ToolUseBlock | ThinkingBlock | ToolResultBlock
@@ -69,6 +79,38 @@ type Block = TextBlock | ImageBlock | DocumentBlock | ToolUseBlock | ThinkingBlo
 interface WireMessage {
   role: 'user' | 'assistant'
   content: Block[]
+}
+
+/** 给单条消息里最后一个可缓存块打上 ephemeral 断点（thinking/redacted_thinking 不可打标） */
+function markLastCacheableBlock(message: WireMessage): WireMessage {
+  for (let i = message.content.length - 1; i >= 0; i -= 1) {
+    const block = message.content[i]!
+    if (block.type === 'thinking' || block.type === 'redacted_thinking') continue
+    const next = [...message.content]
+    next[i] = { ...block, cache_control: EPHEMERAL_CACHE }
+    return { ...message, content: next }
+  }
+  return message
+}
+
+/**
+ * 为多轮消息打双滑窗缓存断点（last 与 last - 2）：
+ * - 每轮对话或每次工具循环正好推进 2 条 wire 消息，上一轮的 last 恰好是下一轮的 last - 2，
+ *   命中上一轮写入的缓存前缀，同时把本轮末尾写入缓存供下一轮复用；
+ * - 加上 tools 与 system 共计最多 4 个断点，严格不超 Anthropic 上限。
+ */
+function withMessageCacheControl(messages: WireMessage[]): WireMessage[] {
+  if (messages.length < 2) return messages
+  const targets = new Set<number>([messages.length - 1])
+  if (messages.length >= 3) targets.add(messages.length - 3)
+  return messages.map((message, index) => (targets.has(index) ? markLastCacheableBlock(message) : message))
+}
+
+function rejectsCacheControl(rejection: UpstreamRejection): boolean {
+  if (rejection.param === 'cache_control') return true
+  if (/cache_control/i.test(rejection.message)) return true
+  // 部分老中转只接受 string 形态的 system，拒绝数组 block
+  return /\bsystem\b.*\bstring\b|\bstring\b.*\bsystem\b/i.test(rejection.message)
 }
 
 function toolInput(argumentsText: string): Record<string, unknown> {
@@ -164,7 +206,7 @@ function thinkingBlocks(signatures: ReasoningSignature[] | undefined): ThinkingB
       if (item.data) out.push({ type: 'redacted_thinking', data: item.data })
       continue
     }
-    if (item.thinking !== undefined && item.signature) {
+    if (item.block_type === 'thinking' && item.thinking !== undefined && item.signature) {
       out.push({ type: 'thinking', thinking: item.thinking, signature: item.signature })
     }
   }
@@ -334,7 +376,6 @@ function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks:
     body['thinking'] = plan.thinking
   }
   const thinkingOn = body['thinking'] !== undefined
-  if (mapped.system) body['system'] = mapped.system
   // **开了思考时 temperature / top_p 有硬约束**（见上面的注释）：
   // 不合法的值一律丢弃（= 让上游用默认值 1），而不是原样发出去吃 400。
   if (request.temperature !== undefined) {
@@ -360,11 +401,6 @@ function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks:
   const toolChoice = mappedChoice?.value
   const sendTools = Boolean(request.tools?.length) && request.tool_choice !== 'none'
   if (sendTools) {
-    body['tools'] = request.tools!.map((tool) => ({
-      name: tool.name,
-      ...(tool.description ? { description: tool.description } : {}),
-      input_schema: tool.parameters,
-    }))
     if (toolChoice !== undefined) body['tool_choice'] = toolChoice
     if (mappedChoice?.downgraded) {
       hooks.warn?.('Anthropic 开启思考时不支持强制工具调用，tool_choice 已降级为 auto', {
@@ -375,10 +411,48 @@ function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks:
   }
   if (stream) body['stream'] = true
 
-  return {
-    url: endpointUrl(target.provider.base_url, '/messages'),
-    init: { method: 'POST', headers, body: JSON.stringify(body) },
+  const url = endpointUrl(target.provider.base_url, '/messages')
+  // 若调用方已通过 extra_body 显式传顶层 cache_control，则不重复叠加块级断点
+  const callerControlsCache = body['cache_control'] !== undefined
+
+  function build(withCacheControl: boolean): BuiltRequest {
+    const enableCache = withCacheControl && !callerControlsCache
+    const payload: Record<string, unknown> = {
+      ...body,
+      messages: enableCache ? withMessageCacheControl(mapped.messages) : mapped.messages,
+    }
+    if (mapped.system) {
+      payload['system'] = enableCache
+        ? [{ type: 'text', text: mapped.system, cache_control: EPHEMERAL_CACHE }]
+        : mapped.system
+    }
+    if (sendTools) {
+      const list = request.tools!
+      payload['tools'] = list.map((tool, index) => ({
+        name: tool.name,
+        ...(tool.description ? { description: tool.description } : {}),
+        input_schema: tool.parameters,
+        ...(enableCache && index === list.length - 1 ? { cache_control: EPHEMERAL_CACHE } : {}),
+      }))
+    }
+    return {
+      url,
+      init: { method: 'POST', headers, body: JSON.stringify(payload) },
+      ...(enableCache
+        ? {
+            onBadRequest(rejection: UpstreamRejection) {
+              if (!rejectsCacheControl(rejection)) return undefined
+              hooks.warn?.('Anthropic 上游不支持 cache_control，已自动降级重试', {
+                model: target.model.model,
+              })
+              return build(false)
+            },
+          }
+        : {}),
+    }
   }
+
+  return build(true)
 }
 
 function parseResponse(json: unknown): ParsedResponse {
