@@ -64,7 +64,7 @@ export default definePlugin({
       async handler({ ctx, argText }) {
         // **不能写成 `ctx.service<LLM>('llm')`。**
         //
-        // 本插件的 manifest 里 `depends: {}`（也不该把自己提供的服务声明成依赖，
+        // 本插件的 manifest 里只声明了可选外部依赖（不包含自身 `llm`；也不该把自己提供的服务声明成依赖，
         // 那会在全新安装时被依赖检查当成 `dependencies_missing` 拒掉）。而框架的
         // `ctx.service()` 对**没在 depends 里声明的服务是硬拒绝**：
         //
