@@ -81,6 +81,7 @@ export async function createBridge() {
   const theme = params.get('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   const fail = params.get('fail') || ''
   const corrupt = params.get('corrupt') === '1'
+  const waiOff = params.get('wai') === 'off'
   document.documentElement.dataset.theme = theme
   let version = config.version
   return {
@@ -103,9 +104,11 @@ export async function createBridge() {
           protocols: [
             { id: 'openai', label: 'OpenAI 兼容（Chat Completions）', capabilities: ['tools', 'json'], default_base_url: 'https://api.openai.com/v1', base_url_hint: '以 /v1 结尾，例如 https://api.deepseek.com/v1' },
             { id: 'openai-responses', label: 'OpenAI Responses', capabilities: ['tools', 'json'], default_base_url: 'https://api.openai.com/v1', base_url_hint: '填写 /v1 或完整的 /v1/responses 地址；中转须支持 Responses API' },
-            { id: 'anthropic', label: 'Anthropic Messages', capabilities: ['tools'], default_base_url: 'https://api.anthropic.com/v1', base_url_hint: '以 /v1 结尾，例如 https://api.anthropic.com/v1' }
+            { id: 'anthropic', label: 'Anthropic Messages', capabilities: ['tools'], default_base_url: 'https://api.anthropic.com/v1', base_url_hint: '以 /v1 结尾，例如 https://api.anthropic.com/v1' },
+            { id: 'gemini', label: 'Google Gemini', capabilities: ['tools', 'json'], default_base_url: 'https://generativelanguage.googleapis.com/v1beta', base_url_hint: '以 /v1beta 结尾，例如 https://generativelanguage.googleapis.com/v1beta' }
           ],
-          limits: { timeout_min: 1000, timeout_max: 28000, call_timeout_max: 20000, max_retries: 2, max_tokens_max: 131072, body_max_bytes: 262144, response_max_bytes: 2097152, stream_max_bytes: 8388608 }
+          model_kinds: ['chat', 'image', 'image-edit', 'stt', 'tts'],
+          limits: { timeout_min: 1000, timeout_max: 28000, call_timeout_max: 20000, max_retries: 2, max_tokens_max: 131072, body_max_bytes: 262144, response_max_bytes: 2097152, stream_max_bytes: 8388608, media_max_bytes: 6291456 }
         })
       }
       if (path.endsWith('/api/config')) {
@@ -138,6 +141,101 @@ export async function createBridge() {
         const body = JSON.parse(init.body)
         const alias = body?.target?.alias || config.default_model || 'chat'
         return json({ ok: true, result: { ok: true, latency_ms: 168, provider: 'deepseek', model: 'deepseek-chat', alias, text: 'pong', usage: { input_tokens: 12, output_tokens: 2 } } })
+      }
+      if (path.endsWith('/api/test-media')) {
+        const body = JSON.parse(init.body)
+        const kind = body?.kind
+        // 1x1 像素透明 PNG 与极短静音 WAV，用于本地预览演示
+        const samplePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+        const sampleWav = 'UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
+        if (kind === 'image' || kind === 'image-edit') {
+          const alias =
+            body?.alias ||
+            (kind === 'image' ? config.default_image_model : config.default_image_edit_model) ||
+            (kind === 'image' ? 'flux-schnell' : 'flux-2-klein-edit')
+          const image = { base64: samplePng, contentType: 'image/png', byteSize: 68 }
+          return json({
+            ok: true,
+            kind,
+            result: {
+              ...image,
+              images: [image],
+              revised_prompt: body?.prompt ? 'preview: ' + body.prompt : undefined,
+              alias,
+              provider: 'workers-ai',
+              model: kind === 'image-edit' ? '@cf/black-forest-labs/flux-2-klein-9b' : '@cf/black-forest-labs/flux-1-schnell',
+              latency_ms: 420,
+            },
+          })
+        }
+        if (kind === 'stt') {
+          return json({
+            ok: true,
+            kind: 'stt',
+            result: {
+              text: '这是本地预览模式返回的语音识别示例文本。',
+              language: body?.language || 'zh',
+              duration: 2.4,
+              alias: body?.alias || config.default_stt_model || 'nova-3',
+              provider: 'workers-ai',
+              model: '@cf/deepgram/nova-3',
+              latency_ms: 310,
+            },
+          })
+        }
+        if (kind === 'tts') {
+          return json({
+            ok: true,
+            kind: 'tts',
+            result: {
+              base64: sampleWav,
+              contentType: 'audio/wav',
+              byteSize: 46,
+              alias: body?.alias || config.default_tts_model || 'aura-2-en',
+              provider: 'workers-ai',
+              model: '@cf/deepgram/aura-2-en',
+              latency_ms: 280,
+            },
+          })
+        }
+        return json({ ok: false, error: 'kind 必须是 image / image-edit / stt / tts' }, 400)
+      }
+      if (path.endsWith('/api/workers-ai')) {
+        if (waiOff) {
+          return json({ ok: true, installed: false, ready: false, reason: '未安装或未启用 workers-ai 插件', status: null, models: [] })
+        }
+        return json({
+          ok: true,
+          installed: true,
+          ready: true,
+          status: {
+            bound: true,
+            enabled: true,
+            allowArbitraryModels: true,
+            defaultTimeoutMs: 15000,
+            defaults: {
+              chat: 'llama-3.3-70b',
+              image: 'flux-schnell',
+              'image-edit': 'flux-2-klein-edit',
+              stt: 'whisper-turbo',
+              tts: 'aura-2-en',
+              embedding: 'bge-m3',
+            },
+            enabledCount: { chat: 2, image: 2, 'image-edit': 1, stt: 2, tts: 1, embedding: 1 },
+            totalEnabled: 9,
+          },
+          models: [
+            { alias: 'llama-3.3-70b', modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', category: 'chat', adapter: 'chat', label: 'Llama 3.3 70B FP8 Fast', capabilities: ['text', 'tools', 'json'], isDefault: true, isPreset: true },
+            { alias: 'gemma-4-26b', modelId: '@cf/google/gemma-4-26b-a4b-it', category: 'chat', adapter: 'chat', label: 'Gemma 4 26B A4B IT', capabilities: ['text', 'vision', 'tools', 'json', 'reasoning'], isDefault: false, isPreset: true },
+            { alias: 'flux-schnell', modelId: '@cf/black-forest-labs/flux-1-schnell', category: 'image', adapter: 'image-flux', label: 'FLUX.1 [schnell]', capabilities: ['image'], isDefault: true, isPreset: true },
+            { alias: 'flux-2-klein', modelId: '@cf/black-forest-labs/flux-2-klein-9b', category: 'image', adapter: 'image-flux2', label: 'FLUX.2 [klein] 9B', capabilities: ['image'], isDefault: false, isPreset: true },
+            { alias: 'flux-2-klein-edit', modelId: '@cf/black-forest-labs/flux-2-klein-9b', category: 'image-edit', adapter: 'edit-flux2', label: 'FLUX.2 [klein] 9B 改图', capabilities: ['image-edit'], isDefault: true, isPreset: true },
+            { alias: 'whisper-turbo', modelId: '@cf/openai/whisper-large-v3-turbo', category: 'stt', adapter: 'stt-whisper-b64', label: 'Whisper Large v3 Turbo', capabilities: ['stt'], isDefault: true, isPreset: true },
+            { alias: 'nova-3', modelId: '@cf/deepgram/nova-3', category: 'stt', adapter: 'stt-deepgram', label: 'Deepgram Nova 3', capabilities: ['stt'], isDefault: false, isPreset: true },
+            { alias: 'aura-2-en', modelId: '@cf/deepgram/aura-2-en', category: 'tts', adapter: 'tts-aura', label: 'Deepgram Aura 2 (EN)', capabilities: ['tts'], isDefault: true, isPreset: true },
+            { alias: 'bge-m3', modelId: '@cf/baai/bge-m3', category: 'embedding', adapter: 'embedding', label: 'BGE-M3 (多语言)', capabilities: ['embedding'], isDefault: true, isPreset: true },
+          ],
+        })
       }
       if (path.endsWith('/api/upstream-models')) {
         return json({ ok: true, models: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-coder'] })

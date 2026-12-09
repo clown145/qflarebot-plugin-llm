@@ -1,5 +1,17 @@
 import { createBridge } from '/bridge.js'
-import type { ConfigGetResponse, ConfigPutRequest, ConfigPutResponse, MetaResponse, ModelsRequest, ModelsResponse, TestRequest, TestResponse } from '../src/apiTypes.js'
+import type {
+  ConfigGetResponse,
+  ConfigPutRequest,
+  ConfigPutResponse,
+  MediaTestRequest,
+  MediaTestResponse,
+  MetaResponse,
+  ModelsRequest,
+  ModelsResponse,
+  TestRequest,
+  TestResponse,
+  WorkersAIStatusResponse,
+} from '../src/apiTypes.js'
 import { isRecord } from '../src/json.js'
 
 type Bridge = Awaited<ReturnType<typeof createBridge>>
@@ -46,7 +58,9 @@ export const api = {
   getConfig: () => request<ConfigGetResponse>('/api/config'),
   saveConfig: (body: ConfigPutRequest) => request<ConfigPutResponse>('/api/config', { method: 'PUT', body: JSON.stringify(body) }),
   test: (body: TestRequest) => request<TestResponse>('/api/test', { method: 'POST', body: JSON.stringify(body) }),
+  testMedia: (body: MediaTestRequest) => request<MediaTestResponse>('/api/test-media', { method: 'POST', body: JSON.stringify(body) }),
   models: (body: ModelsRequest) => request<ModelsResponse>('/api/upstream-models', { method: 'POST', body: JSON.stringify(body) }),
+  workersAi: () => request<WorkersAIStatusResponse>('/api/workers-ai'),
 }
 
 export async function toast(message: string, level: 'info' | 'success' | 'warning' | 'error' = 'info'): Promise<void> {

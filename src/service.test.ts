@@ -3,9 +3,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { createDefaultConfig } from './config/defaults.js'
 import { LIMITS, type StoredConfig } from './config/types.js'
 import { LLMError } from './errors.js'
+import { readJsonLimited } from './http.js'
 import { LLM } from './service.js'
 import { CONFIG_READ_FAILED, fixedStore, type ConfigStore } from './store.js'
 import type { ChatRequest, ChatResult, StreamEvent } from './contract.js'
+import { bytesToBase64 } from './media.js'
+import { streamError } from './upstream.js'
+import type { WorkersAIService, WorkersAIStatus } from './workersAiBridge.js'
 
 /** 流式累计上限；与非流式响应体上限（MAX_RESPONSE_BYTES）是两条独立的线 */
 const STREAM_MAX_BYTES = LIMITS.stream_max_bytes
@@ -369,7 +373,7 @@ describe('LLM 其他方法', () => {
   it('listModels / resolve 只返回公开信息', async () => {
     const llm = client(vi.fn() as unknown as typeof fetch)
     await expect(llm.listModels()).resolves.toEqual([
-      { alias: 'chat', provider: 'p', model: 'm', capabilities: ['text', 'tools', 'json'] },
+      { alias: 'chat', provider: 'p', model: 'm', kind: 'chat', capabilities: ['text', 'tools', 'json'] },
     ])
     const resolved = await llm.resolve('chat')
     expect(resolved.provider_name).toBe('P')
@@ -401,6 +405,17 @@ describe('LLM 其他方法', () => {
     await expect(llm.chat({ model: 'chat', messages: [{ role: 'user', content: 'x' }] }))
       .rejects.toMatchObject({ code: 'config', message: CONFIG_READ_FAILED })
     await expect(llm.ping()).resolves.toMatchObject({ ok: false, error: CONFIG_READ_FAILED })
+  })
+
+  it('currentModel() 在 default_model 为空时不退回 models[0]，与 resolveAnyTarget 一致（P0-9）', async () => {
+    const cfg = config()
+    cfg.default_model = ''
+    const llm = new LLM({ store: fixedStore(cfg), logger })
+    await expect(llm.currentModel()).resolves.toBe('')
+
+    cfg.default_model = '  chat  '
+    const llm2 = new LLM({ store: fixedStore(cfg), logger })
+    await expect(llm2.currentModel()).resolves.toBe('chat')
   })
 })
 
@@ -479,6 +494,107 @@ describe('LLM 错误语义', () => {
     const result = await llm.ping()
     expect(result.ok).toBe(false)
     expect(result.provider).toBeUndefined()
+  })
+
+  it('readJsonLimited 与 fetchJson 超出字节上限时抛出清晰的体积超限错误而非非法 JSON（P1-5）', async () => {
+    // 1. Content-Length 预检超限
+    const declared = new Response('{"ok":true}', { status: 200, headers: { 'content-length': '999999' } })
+    await expect(readJsonLimited(declared, 64)).rejects.toMatchObject({
+      code: 'bad_response',
+      message: expect.stringContaining('超过上限'),
+    })
+
+    // 2. 流式分块超限（无 Content-Length）
+    const encoder = new TextEncoder()
+    const chunked = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"data":"' + 'a'.repeat(50)))
+          controller.enqueue(encoder.encode('b'.repeat(50) + '"}'))
+          controller.close()
+        },
+      }),
+      { status: 200 },
+    )
+    await expect(readJsonLimited(chunked, 64)).rejects.toMatchObject({
+      code: 'bad_response',
+      message: expect.stringContaining('超过上限'),
+    })
+
+    // 3. 恰好等于上限的合法 JSON 放行
+    const exactBody = '{"ok":1}'
+    await expect(readJsonLimited(new Response(exactBody, { status: 200 }), exactBody.length)).resolves.toEqual({ ok: 1 })
+
+    // 4. 通过 LLM.chat 端到端保留 provider/alias 与体积超限消息
+    const cfg = config()
+    cfg.max_retries = 0
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response('{"choices":[]}', {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'content-length': String(LIMITS.response_max_bytes + 1) },
+      }),
+    )
+    await expect(
+      client(fetchMock, cfg).chat({ messages: [{ role: 'user', content: 'hi' }] }),
+    ).rejects.toMatchObject({
+      code: 'bad_response',
+      provider: 'p',
+      alias: 'chat',
+      message: expect.stringContaining('超过上限'),
+    })
+  })
+
+  it('读上游错误响应体期间触发超时或父取消时保留 timeout / aborted 归因，不误报为 network（P1-7）', async () => {
+    const makeAbortableErrorResponse = (signal: AbortSignal | null | undefined, status = 500) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            signal?.addEventListener('abort', () => {
+              controller.error(new DOMException('Aborted', 'AbortError'))
+            })
+          },
+        }),
+        { status },
+      )
+
+    const cfg = multimodalConfig()
+    cfg.max_retries = 0
+
+    // 1. chat (fetchJson) 读 500 错误体期间父取消 -> aborted
+    const abortChat = new AbortController()
+    const chatFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      setTimeout(() => abortChat.abort(), 15)
+      return makeAbortableErrorResponse(init?.signal)
+    })
+    await expect(
+      client(chatFetch, cfg).chat({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], signal: abortChat.signal }),
+    ).rejects.toMatchObject({ code: 'aborted', provider: 'p', alias: 'chat' })
+
+    // 2. stream (openStream) 读 500 错误体期间父取消 -> aborted
+    const abortStream = new AbortController()
+    const streamFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      setTimeout(() => abortStream.abort(), 15)
+      return makeAbortableErrorResponse(init?.signal)
+    })
+    await expect(
+      drain(client(streamFetch, cfg).stream({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], signal: abortStream.signal })),
+    ).rejects.toMatchObject({ code: 'aborted', provider: 'p', alias: 'chat' })
+
+    // 3. speak (fetchBinary) 读 500 错误体期间父取消 -> aborted
+    const abortSpeak = new AbortController()
+    const speakFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      setTimeout(() => abortSpeak.abort(), 15)
+      return makeAbortableErrorResponse(init?.signal)
+    })
+    await expect(
+      client(speakFetch, cfg).speak({ model: 'voice', text: 'hello', signal: abortSpeak.signal }),
+    ).rejects.toMatchObject({ code: 'aborted', provider: 'p', alias: 'voice' })
+
+    // 4. chat 读 500 错误体期间超时 -> timeout
+    const timeoutFetch = vi.fn<typeof fetch>(async (_url, init) => makeAbortableErrorResponse(init?.signal))
+    await expect(
+      client(timeoutFetch, cfg).chat({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], timeout_ms: 1000 }),
+    ).rejects.toMatchObject({ code: 'timeout', provider: 'p', alias: 'chat' })
   })
 })
 
@@ -781,5 +897,931 @@ describe('Anthropic cache_control 兼容降级（端到端）', () => {
     expect(bodies).toHaveLength(2)
     expect(Array.isArray(bodies[0]!['system'])).toBe(true)
     expect(bodies[1]!['system']).toBe('你是助手')
+  })
+})
+
+function makeWorkersAIStatus(overrides: Partial<WorkersAIStatus> = {}): WorkersAIStatus {
+  return {
+    bound: true,
+    enabled: true,
+    allowArbitraryModels: true,
+    defaultTimeoutMs: 15000,
+    defaults: { chat: 'llama', image: 'flux', 'image-edit': 'inpaint', stt: 'whisper', tts: 'melotts', embedding: '' },
+    enabledCount: { chat: 1, image: 1, 'image-edit': 1, stt: 1, tts: 1, embedding: 0 },
+    totalEnabled: 5,
+    ...overrides,
+  }
+}
+
+function makeWorkersAIService(overrides: Partial<WorkersAIService> = {}): WorkersAIService {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const pngB64 = bytesToBase64(pngBytes)
+  const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00])
+  const mp3B64 = bytesToBase64(mp3Bytes)
+  return {
+    contractVersion: 1,
+    status: vi.fn(async () => makeWorkersAIStatus()),
+    listModels: vi.fn(async () => []),
+    resolve: vi.fn(async (category, aliasOrModel) => ({
+      alias: aliasOrModel ?? 'default',
+      modelId: aliasOrModel ?? '@cf/meta/llama',
+      category,
+      adapter: 'default',
+      label: 'Mock',
+      capabilities: ['text'],
+      isDefault: true,
+      isPreset: true,
+    })),
+    chat: vi.fn<WorkersAIService['chat']>(async (req) => ({
+      text: 'from workers-ai',
+      reasoning: 'step by step',
+      tool_calls: req.tools?.length
+        ? [{ id: 'tc-1', name: req.tools[0]!.name, arguments: '{"tz":"UTC"}' }]
+        : undefined,
+      finish_reason: req.tools?.length ? 'tool_calls' : 'stop',
+      alias: req.model ?? 'llama',
+      model: req.model ?? '@cf/meta/llama',
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      latency_ms: 42,
+    })),
+    generateImage: vi.fn(async (req) => ({
+      base64: pngB64,
+      contentType: 'image/png',
+      byteSize: pngBytes.byteLength,
+      alias: req.model ?? 'flux',
+      model: req.model ?? '@cf/black-forest-labs/flux-1-schnell',
+      latency_ms: 88,
+    })),
+    editImage: vi.fn(async (req) => ({
+      base64: pngB64,
+      contentType: 'image/png',
+      byteSize: pngBytes.byteLength,
+      alias: req.model ?? 'inpaint',
+      model: req.model ?? '@cf/runwayml/stable-diffusion-v1-5-inpainting',
+      latency_ms: 95,
+    })),
+    transcribe: vi.fn(async (req) => ({
+      text: '你好世界',
+      language: 'zh',
+      segments: [{ id: 0, start: 0, end: 1.5, text: '你好世界' }],
+      alias: req.model ?? 'whisper',
+      model: req.model ?? '@cf/openai/whisper-large-v3-turbo',
+      latency_ms: 55,
+    })),
+    speak: vi.fn(async (req) => ({
+      base64: mp3B64,
+      contentType: 'audio/mpeg',
+      byteSize: mp3Bytes.byteLength,
+      alias: req.model ?? 'melotts',
+      model: req.model ?? '@cf/myshell-ai/melotts',
+      latency_ms: 33,
+    })),
+    ping: vi.fn(async (opts) => ({
+      ok: true,
+      category: opts?.category ?? 'chat',
+      alias: opts?.model ?? 'llama',
+      model: opts?.model ?? '@cf/meta/llama',
+      latency_ms: 12,
+      detail: 'pong',
+    })),
+    ...overrides,
+  }
+}
+
+function multimodalConfig(): StoredConfig {
+  const value = config()
+  value.models = [
+    { alias: 'chat', provider: 'p', model: 'gpt-4o', enabled: true },
+    { alias: 'draw', provider: 'p', model: 'dall-e-3', kind: 'image', enabled: true },
+    { alias: 'edit', provider: 'p', model: 'gpt-image-1', kind: 'image-edit', enabled: true },
+    { alias: 'listen', provider: 'p', model: 'whisper-1', kind: 'stt', enabled: true },
+    { alias: 'voice', provider: 'p', model: 'tts-1', kind: 'tts', enabled: true },
+  ]
+  value.default_model = 'chat'
+  value.default_image_model = 'draw'
+  value.default_image_edit_model = 'edit'
+  value.default_stt_model = 'listen'
+  value.default_tts_model = 'voice'
+  value.workers_ai_models = [
+    { alias: 'wai-chat', target: '@cf/meta/llama-3.3-70b', kind: 'chat', capabilities: ['text', 'image', 'tools'], enabled: true },
+    { alias: 'wai-img', target: '@cf/black-forest-labs/flux-1-schnell', kind: 'image', enabled: true },
+    { alias: 'wai-edit', target: '@cf/runwayml/sd-inpainting', kind: 'image-edit', enabled: true },
+    { alias: 'wai-stt', target: '@cf/openai/whisper', kind: 'stt', enabled: true },
+    { alias: 'wai-tts', target: '@cf/myshell-ai/melotts', kind: 'tts', enabled: true },
+  ]
+  value.max_retries = 0
+  return value
+}
+
+describe('多模态模型过滤与 resolve(alias, { kind })', () => {
+  it('listModels() 默认仅返回 chat，不泄漏画图/语音模型；按 kind 和 all 可查询其余类型', async () => {
+    const llm = new LLM({ store: fixedStore(multimodalConfig()), logger, fetch: vi.fn() as unknown as typeof fetch })
+    const defaultList = await llm.listModels()
+    expect(defaultList.map((m) => m.alias)).toEqual(['chat'])
+    expect(defaultList[0]?.kind).toBe('chat')
+
+    expect((await llm.listModels({ kind: 'image' })).map((m) => m.alias)).toEqual(['draw'])
+    expect((await llm.listModels({ kind: 'image-edit' })).map((m) => m.alias)).toEqual(['edit'])
+    expect((await llm.listModels({ kind: 'stt' })).map((m) => m.alias)).toEqual(['listen'])
+    expect((await llm.listModels({ kind: 'tts' })).map((m) => m.alias)).toEqual(['voice'])
+
+    const allList = await llm.listModels({ all: true })
+    expect(allList.map((m) => m.alias)).toEqual(['chat', 'draw', 'edit', 'listen', 'voice'])
+  })
+
+  it('resolve 支持按 kind 取对应默认别名，类型不匹配抛 bad_request', async () => {
+    const llm = new LLM({ store: fixedStore(multimodalConfig()), logger })
+    await expect(llm.resolve(undefined, { kind: 'chat' })).resolves.toMatchObject({ alias: 'chat', kind: 'chat', provider_name: 'P' })
+    await expect(llm.resolve(undefined, { kind: 'image' })).resolves.toMatchObject({ alias: 'draw', kind: 'image' })
+    await expect(llm.resolve(undefined, { kind: 'image-edit' })).resolves.toMatchObject({ alias: 'edit', kind: 'image-edit' })
+    await expect(llm.resolve(undefined, { kind: 'stt' })).resolves.toMatchObject({ alias: 'listen', kind: 'stt' })
+    await expect(llm.resolve(undefined, { kind: 'tts' })).resolves.toMatchObject({ alias: 'voice', kind: 'tts' })
+
+    // 错配 kind 均报 bad_request
+    await expect(llm.resolve('draw', { kind: 'chat' })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.resolve('chat', { kind: 'image' })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.resolve('listen', { kind: 'tts' })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.chat({ model: 'draw', messages: [{ role: 'user', content: 'hi' }] })).rejects.toMatchObject({ code: 'bad_request' })
+  })
+
+  it('缺少对应类型的默认别名时 resolve 抛 config', async () => {
+    const cfg = multimodalConfig()
+    delete cfg.default_image_model
+    delete cfg.default_tts_model
+    const llm = new LLM({ store: fixedStore(cfg), logger })
+    await expect(llm.resolve(undefined, { kind: 'image' })).rejects.toMatchObject({ code: 'config' })
+    await expect(llm.resolve(undefined, { kind: 'tts' })).rejects.toMatchObject({ code: 'config' })
+  })
+
+  it('Workers AI 绑定在服务可用时可 resolve，不可用时抛 config，类型不匹配抛 bad_request', async () => {
+    const unavailable = new LLM({ store: fixedStore(multimodalConfig()), logger, workersAi: null })
+    await expect(unavailable.resolve('wai-chat', { kind: 'chat' })).rejects.toMatchObject({ code: 'config', provider: 'workers-ai' })
+    await expect(unavailable.resolve('wai-img', { kind: 'chat' })).rejects.toMatchObject({ code: 'bad_request' })
+
+    const available = new LLM({ store: fixedStore(multimodalConfig()), logger, workersAi: makeWorkersAIService() })
+    await expect(available.resolve('wai-chat', { kind: 'chat' })).resolves.toMatchObject({
+      alias: 'wai-chat',
+      provider: 'workers-ai',
+      provider_name: 'Workers AI',
+      source: 'workers-ai',
+      kind: 'chat',
+      model: '@cf/meta/llama-3.3-70b',
+      capabilities: ['text', 'image', 'tools'],
+    })
+    await expect(available.resolve('wai-img', { kind: 'image' })).resolves.toMatchObject({
+      alias: 'wai-img',
+      provider: 'workers-ai',
+      source: 'workers-ai',
+      kind: 'image',
+    })
+  })
+})
+
+describe('Workers AI 可选桥接', () => {
+  it('未安装 workers-ai 时：外部模型正常工作，Workers AI 从 listModels 隐藏，显式调用抛 config', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ choices: [{ message: { content: 'ext ok' }, finish_reason: 'stop' }] }),
+    )
+    const llm = new LLM({ store: fixedStore(multimodalConfig()), logger, fetch: fetchMock, workersAi: null })
+
+    expect((await llm.listModels()).map((m) => m.alias)).toEqual(['chat'])
+    expect((await llm.listModels({ all: true })).map((m) => m.alias)).not.toContain('wai-chat')
+    expect((await llm.chat({ model: 'chat', messages: [{ role: 'user', content: 'hi' }] })).text).toBe('ext ok')
+
+    await expect(llm.chat({ model: 'wai-chat', messages: [{ role: 'user', content: 'hi' }] }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai' })
+    await expect(drain(llm.stream({ model: 'wai-chat', messages: [{ role: 'user', content: 'hi' }] })))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai' })
+    await expect(llm.generateImage({ model: 'wai-img', prompt: 'cat' }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai' })
+    await expect(llm.editImage({ model: 'wai-edit', prompt: 'red hat', image: new Uint8Array([1, 2, 3, 4]) }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai' })
+    await expect(llm.transcribe({ model: 'wai-stt', audio: new Uint8Array([1, 2, 3, 4]) }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai' })
+    await expect(llm.speak({ model: 'wai-tts', text: 'hello' }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai' })
+    await expect(llm.ping({ alias: 'wai-chat' })).resolves.toMatchObject({ ok: false, provider: 'workers-ai', alias: 'wai-chat' })
+  })
+
+  it.each([
+    ['已停用', { bound: true, enabled: false }, 'disabled'],
+    ['未绑定 env.AI', { bound: false, enabled: true }, 'unbound'],
+  ] as const)('workers-ai %s 时：listModels 隐藏桥接模型，外部模型可用，显式调用映射为 config 错误', async (_label, statusOverrides, errCode) => {
+    const workersAi = makeWorkersAIService({
+      status: vi.fn(async () => makeWorkersAIStatus(statusOverrides)),
+      chat: vi.fn(async () => {
+        throw Object.assign(new Error(`workers-ai ${errCode}`), { code: errCode })
+      }),
+    })
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ choices: [{ message: { content: 'ext ok' }, finish_reason: 'stop' }] }),
+    )
+    const llm = new LLM({ store: fixedStore(multimodalConfig()), logger, fetch: fetchMock, workersAi })
+
+    expect((await llm.listModels()).map((m) => m.alias)).toEqual(['chat'])
+    expect((await llm.listModels({ all: true })).map((m) => m.alias)).toEqual(['chat', 'draw', 'edit', 'listen', 'voice'])
+    // P1-8: resolve() 也必须校验 isWorkersAIReady()，让 agent 在下载图片前快速失败
+    await expect(llm.resolve('wai-chat', { kind: 'chat' }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai', alias: 'wai-chat' })
+    expect((await llm.chat({ model: 'chat', messages: [{ role: 'user', content: 'hi' }] })).text).toBe('ext ok')
+    await expect(llm.chat({ model: 'wai-chat', messages: [{ role: 'user', content: 'hi' }] }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai', alias: 'wai-chat' })
+  })
+
+  it('workers-ai status() 抛错时 resolve() 同样快速失败（P1-8）', async () => {
+    const workersAi = makeWorkersAIService({
+      status: vi.fn(async () => {
+        throw new Error('rpc down')
+      }),
+    })
+    const llm = new LLM({ store: fixedStore(multimodalConfig()), logger, workersAi })
+    await expect(llm.resolve('wai-chat', { kind: 'chat' }))
+      .rejects.toMatchObject({ code: 'config', provider: 'workers-ai', alias: 'wai-chat' })
+  })
+
+  it('ping({ provider: "workers-ai" }) 优先探测默认/首个启用 Workers AI 对话绑定，无启用绑定时返回可读错误（P2-2）', async () => {
+    const workersAi = makeWorkersAIService()
+
+    // 1. default_model 是外部模型：选择首个启用的 Workers AI 对话绑定
+    const cfg1 = multimodalConfig()
+    cfg1.workers_ai_models = [
+      { alias: 'wai-img', target: '@cf/black-forest-labs/flux-1-schnell', kind: 'image', enabled: true },
+      { alias: 'wai-chat-1', target: '@cf/meta/llama-3.3-70b', kind: 'chat', enabled: true },
+      { alias: 'wai-chat-2', target: '@cf/qwen/qwen2.5', kind: 'chat', enabled: true },
+    ]
+    const llm1 = new LLM({ store: fixedStore(cfg1), logger, workersAi })
+    await expect(llm1.ping({ provider: 'workers-ai' })).resolves.toMatchObject({
+      ok: true,
+      alias: 'wai-chat-1',
+      provider: 'workers-ai',
+      text: 'pong',
+    })
+
+    // 2. default_model 指向某个 Workers AI 对话绑定时优先探测它
+    const cfg2 = { ...cfg1, default_model: 'wai-chat-2' }
+    const llm2 = new LLM({ store: fixedStore(cfg2), logger, workersAi })
+    await expect(llm2.ping({ provider: 'workers-ai' })).resolves.toMatchObject({
+      ok: true,
+      alias: 'wai-chat-2',
+      provider: 'workers-ai',
+    })
+
+    // 3. 仅有非 chat 启用绑定时回退到首个启用绑定
+    const cfg3 = multimodalConfig()
+    cfg3.workers_ai_models = [
+      { alias: 'wai-img-only', target: '@cf/black-forest-labs/flux-1-schnell', kind: 'image', enabled: true },
+    ]
+    const llm3 = new LLM({ store: fixedStore(cfg3), logger, workersAi })
+    await expect(llm3.ping({ provider: 'workers-ai' })).resolves.toMatchObject({
+      ok: true,
+      alias: 'wai-img-only',
+      provider: 'workers-ai',
+    })
+
+    // 4. 没有任何启用的 Workers AI 绑定时返回清晰错误
+    const cfg4 = multimodalConfig()
+    cfg4.workers_ai_models = [
+      { alias: 'wai-off', target: '@cf/meta/llama-3.3-70b', kind: 'chat', enabled: false },
+    ]
+    const llm4 = new LLM({ store: fixedStore(cfg4), logger, workersAi })
+    await expect(llm4.ping({ provider: 'workers-ai' })).resolves.toMatchObject({
+      ok: false,
+      provider: 'workers-ai',
+      error: expect.stringContaining('Workers AI'),
+    })
+  })
+
+  it('workers-ai 就绪时：listModels 包含对应类型绑定，chat / stream / 四类多模态 / ping 全链路工作', async () => {
+    const workersAi = makeWorkersAIService()
+    const llm = new LLM({ store: fixedStore(multimodalConfig()), logger, workersAi })
+
+    expect((await llm.listModels()).map((m) => m.alias)).toEqual(['chat', 'wai-chat'])
+    expect((await llm.listModels({ kind: 'image' })).map((m) => m.alias)).toEqual(['draw', 'wai-img'])
+    expect((await llm.listModels({ all: true })).map((m) => m.alias)).toContain('wai-tts')
+
+    // chat（含带点号工具名消毒与还原）
+    const chatRes = await llm.chat({
+      model: 'wai-chat',
+      messages: [{ role: 'user', content: '几点了' }],
+      tools: [{ name: 'time.now', description: '查时间', parameters: { type: 'object' } }],
+    })
+    expect(chatRes).toMatchObject({
+      text: 'from workers-ai',
+      reasoning: 'step by step',
+      alias: 'wai-chat',
+      provider: 'workers-ai',
+      model: '@cf/meta/llama-3.3-70b',
+      tool_calls: [{ id: 'tc-1', name: 'time.now', arguments: '{"tz":"UTC"}' }],
+    })
+    expect(vi.mocked(workersAi.chat).mock.calls[0]?.[0]?.tools?.[0]?.name).toBe('time_now')
+
+    // stream 合成 reasoning_delta + text_delta + tool_call_delta + done
+    const streamEvents: StreamEvent[] = []
+    for await (const ev of llm.stream({
+      model: 'wai-chat',
+      messages: [{ role: 'user', content: '几点了' }],
+      tools: [{ name: 'time.now', parameters: { type: 'object' } }],
+    })) {
+      streamEvents.push(ev)
+    }
+    expect(streamEvents.map((e) => e.type)).toEqual(['reasoning_delta', 'text_delta', 'tool_call_delta', 'done'])
+    expect(streamEvents[0]).toEqual({ type: 'reasoning_delta', text: 'step by step' })
+    expect(streamEvents[1]).toEqual({ type: 'text_delta', text: 'from workers-ai' })
+    expect(streamEvents[2]).toEqual({
+      type: 'tool_call_delta',
+      index: 0,
+      id: 'tc-1',
+      name: 'time.now',
+      arguments_delta: '{"tz":"UTC"}',
+    })
+    expect(streamEvents[3]).toMatchObject({ type: 'done', result: { alias: 'wai-chat', provider: 'workers-ai' } })
+
+    // generateImage
+    const imgRes = await llm.generateImage({ model: 'wai-img', prompt: 'sunset', size: '1024x768', steps: 4 })
+    expect(imgRes).toMatchObject({
+      alias: 'wai-img',
+      provider: 'workers-ai',
+      contentType: 'image/png',
+      images: [{ contentType: 'image/png' }],
+    })
+    expect(vi.mocked(workersAi.generateImage).mock.calls[0]?.[0]).toMatchObject({
+      model: '@cf/black-forest-labs/flux-1-schnell',
+      prompt: 'sunset',
+      width: 1024,
+      height: 768,
+      steps: 4,
+    })
+
+    // editImage
+    const sampleImg = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2])
+    const editRes = await llm.editImage({ model: 'wai-edit', prompt: 'add snow', image: sampleImg, strength: 0.7 })
+    expect(editRes).toMatchObject({ alias: 'wai-edit', provider: 'workers-ai', contentType: 'image/png' })
+    expect(vi.mocked(workersAi.editImage).mock.calls[0]?.[0]).toMatchObject({
+      model: '@cf/runwayml/sd-inpainting',
+      prompt: 'add snow',
+      image: sampleImg,
+      strength: 0.7,
+    })
+
+    // transcribe
+    const sampleAudio = new Uint8Array([0x49, 0x44, 0x33, 3, 0, 0])
+    const sttRes = await llm.transcribe({ model: 'wai-stt', audio: sampleAudio, language: 'zh', vad_filter: true })
+    expect(sttRes).toMatchObject({
+      text: '你好世界',
+      language: 'zh',
+      alias: 'wai-stt',
+      provider: 'workers-ai',
+      segments: [{ id: 0, start: 0, end: 1.5, text: '你好世界' }],
+    })
+    expect(vi.mocked(workersAi.transcribe).mock.calls[0]?.[0]).toMatchObject({
+      model: '@cf/openai/whisper',
+      language: 'zh',
+      vad_filter: true,
+    })
+
+    // speak
+    const ttsRes = await llm.speak({ model: 'wai-tts', text: '早安', voice: 'luna', lang: 'zh', format: 'mp3' })
+    expect(ttsRes).toMatchObject({ alias: 'wai-tts', provider: 'workers-ai', contentType: 'audio/mpeg' })
+    expect(vi.mocked(workersAi.speak).mock.calls[0]?.[0]).toMatchObject({
+      model: '@cf/myshell-ai/melotts',
+      text: '早安',
+      voice: 'luna',
+      speaker: 'luna',
+      lang: 'zh',
+      encoding: 'mp3',
+    })
+
+    // ping
+    const pingRes = await llm.ping({ alias: 'wai-img' })
+    expect(pingRes).toMatchObject({ ok: true, alias: 'wai-img', provider: 'workers-ai', text: 'pong' })
+    expect(vi.mocked(workersAi.ping)).toHaveBeenCalledWith({
+      category: 'image',
+      model: '@cf/black-forest-labs/flux-1-schnell',
+    })
+  })
+})
+
+describe('外部多模态接口与纵深防御（generateImage / editImage / transcribe / speak / ping）', () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1])
+  const pngB64 = bytesToBase64(pngBytes)
+  const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x01, 0x02])
+
+  it('四类外部多模态接口按默认模型正常调用并校验入参', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url)
+      if (target.endsWith('/images/generations') || target.endsWith('/images/edits')) {
+        return jsonResponse({ data: [{ b64_json: pngB64, revised_prompt: 'refined' }] })
+      }
+      if (target.endsWith('/audio/transcriptions')) {
+        return jsonResponse({ text: 'hello world', language: 'en', duration: 2.5 })
+      }
+      if (target.endsWith('/audio/speech')) {
+        return new Response(mp3Bytes, { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+      }
+      return jsonResponse({}, 404)
+    })
+    const llm = client(fetchMock, multimodalConfig())
+
+    const img = await llm.generateImage({ prompt: 'a cat' })
+    expect(img).toMatchObject({ alias: 'draw', provider: 'p', model: 'dall-e-3', contentType: 'image/png', revised_prompt: 'refined' })
+
+    const edited = await llm.editImage({ prompt: 'add hat', image: pngBytes })
+    expect(edited).toMatchObject({ alias: 'edit', provider: 'p', model: 'gpt-image-1', contentType: 'image/png' })
+
+    const stt = await llm.transcribe({ audio: mp3Bytes, language: 'en' })
+    expect(stt).toMatchObject({ alias: 'listen', provider: 'p', model: 'whisper-1', text: 'hello world', language: 'en', duration: 2.5 })
+
+    const tts = await llm.speak({ text: 'hi there', voice: 'nova', format: 'mp3', speed: 1.25 })
+    expect(tts).toMatchObject({ alias: 'voice', provider: 'p', model: 'tts-1', contentType: 'audio/mpeg', byteSize: mp3Bytes.byteLength })
+
+    // 入参校验拦截
+    await expect(llm.generateImage({ prompt: '   ' })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.generateImage({ prompt: 'cat', n: 5 })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.editImage({ prompt: '', image: pngBytes })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.editImage({ prompt: 'ok', image: null as never })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.transcribe({ audio: null as never })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.speak({ text: '' })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.speak({ text: 'ok', speed: 5 })).rejects.toMatchObject({ code: 'bad_request' })
+  })
+
+  it('ping 覆盖非 chat 类型（image / tts / image-edit / stt 及不支持的协议）', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).endsWith('/images/generations')) {
+        return jsonResponse({ data: [{ b64_json: pngB64 }] })
+      }
+      if (String(url).endsWith('/audio/speech')) {
+        return new Response(mp3Bytes, { status: 200, headers: { 'content-type': 'audio/mpeg' } })
+      }
+      return jsonResponse({}, 404)
+    })
+    const cfg = multimodalConfig()
+    cfg.providers.push(
+      { id: 'ant', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://ant.test/v1', api_key: 'sk-a', enabled: true },
+      { id: 'gem', name: 'Gemini', protocol: 'gemini', base_url: 'https://gem.test/v1beta', api_key: 'sk-g', enabled: true },
+    )
+    cfg.models.push(
+      { alias: 'ant-edit', provider: 'ant', model: 'claude', kind: 'image-edit', enabled: true },
+      { alias: 'gem-stt', provider: 'gem', model: 'gemini-2.5-flash', kind: 'stt', enabled: true },
+    )
+    const llm = client(fetchMock, cfg)
+
+    const imgPing = await llm.ping({ alias: 'draw' })
+    expect(imgPing).toMatchObject({ ok: true, alias: 'draw', provider: 'p' })
+    expect(imgPing.text).toContain('文生图正常')
+
+    const ttsPing = await llm.ping({ alias: 'voice' })
+    expect(ttsPing).toMatchObject({ ok: true, alias: 'voice', provider: 'p' })
+    expect(ttsPing.text).toContain('语音合成正常')
+
+    const callsBefore = fetchMock.mock.calls.length
+    const editPing = await llm.ping({ alias: 'edit' })
+    const sttPing = await llm.ping({ alias: 'listen' })
+    expect(editPing).toMatchObject({ ok: true, alias: 'edit', latency_ms: 0 })
+    expect(sttPing).toMatchObject({ ok: true, alias: 'listen', latency_ms: 0 })
+    expect(fetchMock).toHaveBeenCalledTimes(callsBefore)
+
+    await expect(llm.ping({ alias: 'ant-edit' })).resolves.toMatchObject({ ok: false, alias: 'ant-edit', provider: 'ant' })
+    await expect(llm.ping({ alias: 'gem-stt' })).resolves.toMatchObject({ ok: false, alias: 'gem-stt', provider: 'gem' })
+  })
+
+  it('元数据地址纵深防御覆盖所有外部多模态方法与 ping，一次 fetch 都不发生', async () => {
+    const cfg = multimodalConfig()
+    cfg.providers[0]!.base_url = 'http://169.254.169.254/v1'
+    cfg.providers[0]!.allow_http = true
+    const fetchMock = vi.fn<typeof fetch>()
+    const llm = client(fetchMock, cfg)
+
+    await expect(llm.generateImage({ prompt: 'a' })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.editImage({ prompt: 'a', image: pngBytes })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.transcribe({ audio: mp3Bytes })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.speak({ text: 'a' })).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(llm.ping({ alias: 'edit' })).resolves.toMatchObject({ ok: false })
+    await expect(llm.ping({ alias: 'listen' })).resolves.toMatchObject({ ok: false })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('LLM.ping 检测 Gemini imagen-* 被误配为 image-edit 并返回明确不支持错误（P2-9）', async () => {
+    const cfg = multimodalConfig()
+    cfg.providers.push({
+      id: 'gem',
+      name: 'Gemini',
+      protocol: 'gemini',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta',
+      api_key: 'sk-g',
+      enabled: true,
+    })
+    cfg.models.push(
+      { alias: 'imagen-edit', provider: 'gem', model: 'imagen-3.0-generate-002', kind: 'image-edit', enabled: true },
+      { alias: 'imagen-prefixed-edit', provider: 'gem', model: 'models/imagen-4.0-generate-001', kind: 'image-edit', enabled: true },
+    )
+    const fetchMock = vi.fn<typeof fetch>()
+    const llm = client(fetchMock, cfg)
+
+    await expect(llm.ping({ alias: 'imagen-edit' })).resolves.toEqual({
+      ok: false,
+      latency_ms: 0,
+      alias: 'imagen-edit',
+      provider: 'gem',
+      model: 'imagen-3.0-generate-002',
+      error: 'Imagen 仅支持文生图，不支持改图',
+    })
+    await expect(llm.ping({ alias: 'imagen-prefixed-edit' })).resolves.toMatchObject({
+      ok: false,
+      alias: 'imagen-prefixed-edit',
+      provider: 'gem',
+      error: 'Imagen 仅支持文生图，不支持改图',
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('generateImage / editImage 拒绝非正数或小于 1 的小数宽高（P2-12）', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+    const llm = client(fetchMock, multimodalConfig())
+    for (const bad of [{ width: 0 }, { height: 0 }, { width: -10 }, { width: 0.5, height: 512 }, { height: 0.25 }]) {
+      await expect(llm.generateImage({ prompt: 'a cat', ...bad })).rejects.toMatchObject({ code: 'bad_request' })
+      await expect(llm.editImage({ prompt: 'a cat', image: pngBytes, ...bad })).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('Round-2 回归：fetchBinary 取消/超限归因与全链路错误脱敏（P1-8 / P1-9）', () => {
+  it('fetchBinary 超限错误附带 provider/alias，且父取消优先于读取错误归因为 aborted（P1-8）', async () => {
+    // 1. 响应体超限（Content-Length > 6 MiB）-> bad_response 且含 provider/alias
+    const cfg = multimodalConfig()
+    const oversizedFetch = vi.fn<typeof fetch>(async () =>
+      new Response(new Uint8Array(16), {
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg', 'content-length': String(10 * 1024 * 1024) },
+      }),
+    )
+    const llmOverflow = client(oversizedFetch, cfg)
+    await expect(llmOverflow.speak({ text: 'hello' })).rejects.toMatchObject({
+      code: 'bad_response',
+      provider: 'p',
+      alias: 'voice',
+    })
+
+    // 2. 读取二进制流期间触发父取消（即使流抛 LLMError）-> 优先归因为 aborted 并附带 provider/alias
+    const controller = new AbortController()
+    const abortDuringReadFetch = vi.fn<typeof fetch>(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull() {
+          controller.abort()
+          return Promise.reject(new LLMError('bad_response', 'should be overridden by parent abort'))
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'audio/mpeg' } })
+    })
+    const llmAbort = client(abortDuringReadFetch, cfg)
+    await expect(llmAbort.speak({ text: 'hello', signal: controller.signal })).rejects.toMatchObject({
+      code: 'aborted',
+      provider: 'p',
+      alias: 'voice',
+    })
+
+    // 3. 读取二进制流期间触发超时（即使流抛 LLMError）-> 优先归因为 timeout 并附带 provider/alias
+    vi.useFakeTimers()
+    try {
+      const timeoutDuringReadFetch = vi.fn<typeof fetch>(async (_url, init) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            init?.signal?.addEventListener('abort', () => {
+              ctrl.error(new LLMError('bad_response', 'should be overridden by timeout'))
+            })
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'audio/mpeg' } })
+      })
+      const llmTimeout = client(timeoutDuringReadFetch, cfg)
+      const pending = llmTimeout.speak({ text: 'hello', timeout_ms: 1000 })
+      const settled = pending.catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(1050)
+      await expect(settled).resolves.toMatchObject({
+        code: 'timeout',
+        provider: 'p',
+        alias: 'voice',
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('Gemini chat 与 stream 端到端保留 promptFeedback 安全拦截错误并脱敏 200 json.error（P1-9 / P1-12）', async () => {
+    const apiKey = 'custom-gem-secret-key-xyz'
+    const cfg = createDefaultConfig()
+    cfg.providers = [{
+      id: 'gem',
+      name: 'Gemini',
+      protocol: 'gemini',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta',
+      api_key: apiKey,
+      enabled: true,
+    }]
+    cfg.models = [{ alias: 'g', provider: 'gem', model: 'gemini-2.5-flash', enabled: true }]
+    cfg.default_model = 'g'
+    cfg.max_retries = 0
+
+    // 1. chat HTTP 200 内嵌 json.error -> 脱敏 apiKey 且保留 provider / alias
+    const errLlm = client(
+      vi.fn<typeof fetch>(async () => jsonResponse({ error: { code: 401, message: `bad key ${apiKey}` } })),
+      cfg,
+    )
+    const err = await errLlm.chat({ model: 'g', messages: [{ role: 'user', content: 'hi' }] }).catch((e: unknown) => e)
+    expect(err).toMatchObject({ code: 'auth', provider: 'gem', alias: 'g' })
+    expect((err as Error).message).not.toContain(apiKey)
+
+    // 2. chat promptFeedback.blockReason -> 抛明确安全拦截错误并保留 detail
+    const blockChatLlm = client(
+      vi.fn<typeof fetch>(async () => jsonResponse({ candidates: [], promptFeedback: { blockReason: 'SAFETY' } })),
+      cfg,
+    )
+    await expect(blockChatLlm.chat({ model: 'g', messages: [{ role: 'user', content: 'hi' }] })).rejects.toMatchObject({
+      code: 'bad_response',
+      provider: 'gem',
+      alias: 'g',
+      detail: 'SAFETY',
+      message: expect.stringContaining('请求被上游安全策略拦截：SAFETY'),
+    })
+
+    // 3. stream prompt_feedback.block_reason -> 不再误报「未收到完成标记」
+    const blockStreamLlm = client(
+      vi.fn<typeof fetch>(async () =>
+        sseResponse(['data: {"candidates":[],"prompt_feedback":{"block_reason":"PROHIBITED_CONTENT"}}\n\n']),
+      ),
+      cfg,
+    )
+    await expect(
+      drain(blockStreamLlm.stream({ model: 'g', messages: [{ role: 'user', content: 'hi' }] })),
+    ).rejects.toMatchObject({
+      code: 'bad_response',
+      provider: 'gem',
+      alias: 'g',
+      detail: 'PROHIBITED_CONTENT',
+      message: expect.stringContaining('请求被上游安全策略拦截：PROHIBITED_CONTENT'),
+    })
+  })
+
+  it('fetchJson / fetchBinary / stream 读取响应体异常时脱敏密钥与 URL 查询串（错误与 warn 日志均不泄漏，P1-9）', async () => {
+    const apiKey = 'sk-top-secret-key-123456'
+    const querySecret = 'qs-secret-token-abcdef'
+    const sigSecret = 'presigned-sig-987654'
+    const logs: Array<{ message: string; data: unknown }> = []
+    const captureLogger: Logger = {
+      debug() {},
+      info() {},
+      warn(message, data) { logs.push({ message, data }) },
+      error() {},
+    }
+
+    const cfg = multimodalConfig()
+    cfg.providers[0]!.api_key = apiKey
+    cfg.providers[0]!.base_url = `https://gw.test/v1?key=${querySecret}`
+    cfg.max_retries = 0
+
+    const leakStream = () =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          return Promise.reject(
+            new Error(`read failed for https://gw.test/v1/x?key=${querySecret}&sig=${sigSecret} auth=${apiKey}`),
+          )
+        },
+      })
+
+    // 1. fetchJson 读取响应体失败 (transport.ts:100)
+    const jsonLlm = new LLM({
+      store: fixedStore(cfg),
+      logger: captureLogger,
+      fetch: vi.fn<typeof fetch>(async () => new Response(leakStream(), { status: 200 })),
+    })
+    const jsonErr = await jsonLlm.chat({ model: 'chat', messages: [{ role: 'user', content: 'hi' }] }).catch((e: unknown) => e)
+    expect(jsonErr).toMatchObject({ code: 'bad_response', provider: 'p', alias: 'chat' })
+    expect((jsonErr as Error).message).not.toContain(apiKey)
+    expect((jsonErr as Error).message).not.toContain(querySecret)
+    expect((jsonErr as Error).message).not.toContain(sigSecret)
+
+    // 2. fetchBinary 读取二进制响应体失败 (transport.ts:224)
+    const binLlm = new LLM({
+      store: fixedStore(cfg),
+      logger: captureLogger,
+      fetch: vi.fn<typeof fetch>(async () =>
+        new Response(leakStream(), { status: 200, headers: { 'content-type': 'audio/mpeg' } }),
+      ),
+    })
+    const binErr = await binLlm.speak({ text: 'hi' }).catch((e: unknown) => e)
+    expect(binErr).toMatchObject({ code: 'bad_response', provider: 'p', alias: 'voice' })
+    expect((binErr as Error).message).not.toContain(apiKey)
+    expect((binErr as Error).message).not.toContain(querySecret)
+    expect((binErr as Error).message).not.toContain(sigSecret)
+
+    // 3. stream 读取流失败 (service.ts:391)
+    const streamLlm = new LLM({
+      store: fixedStore(cfg),
+      logger: captureLogger,
+      fetch: vi.fn<typeof fetch>(async () =>
+        new Response(leakStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      ),
+    })
+    const streamErr = await drain(streamLlm.stream({ model: 'chat', messages: [{ role: 'user', content: 'hi' }] }))
+      .catch((e: unknown) => e)
+    expect(streamErr).toMatchObject({ code: 'bad_response', provider: 'p', alias: 'chat' })
+    expect((streamErr as Error).message).not.toContain(apiKey)
+    expect((streamErr as Error).message).not.toContain(querySecret)
+    expect((streamErr as Error).message).not.toContain(sigSecret)
+
+    // warn 日志同样不包含任何凭据或查询串
+    const serializedLogs = JSON.stringify(logs)
+    expect(serializedLogs).not.toContain(apiKey)
+    expect(serializedLogs).not.toContain(querySecret)
+    expect(serializedLogs).not.toContain(sigSecret)
+  })
+})
+
+describe('Round-3 回归：流式超时/取消优先归因、残留脱敏与非法尺寸拦截（P1-2 / P1-3 / P2-5）', () => {
+  it('LLM.stream() 超时触发提前 EOF（无 [DONE]）与 TypeError: terminated 均归因为 timeout（P1-2）', async () => {
+    vi.useFakeTimers()
+    try {
+      const cfg = config()
+      cfg.max_retries = 0
+      const encoder = new TextEncoder()
+
+      // 1. 超时导致流提前关闭（clean EOF 无 [DONE]，原本会抛 bad_response）
+      const eofOnTimeoutFetch = vi.fn<typeof fetch>(async (_url, init) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'))
+            init?.signal?.addEventListener('abort', () => {
+              ctrl.close()
+            })
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      })
+      const eofLlm = client(eofOnTimeoutFetch, cfg)
+      const eofPending = drain(eofLlm.stream({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], timeout_ms: 1000 }))
+        .catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(1050)
+      await expect(eofPending).resolves.toMatchObject({
+        code: 'timeout',
+        provider: 'p',
+        alias: 'chat',
+      })
+
+      // 2. 超时触发非 AbortError 的 TypeError('terminated')（undici 常见）
+      const terminatedOnTimeoutFetch = vi.fn<typeof fetch>(async (_url, init) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'))
+            init?.signal?.addEventListener('abort', () => {
+              ctrl.error(new TypeError('terminated'))
+            })
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      })
+      const termLlm = client(terminatedOnTimeoutFetch, cfg)
+      const termPending = drain(termLlm.stream({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], timeout_ms: 1000 }))
+        .catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(1050)
+      await expect(termPending).resolves.toMatchObject({
+        code: 'timeout',
+        provider: 'p',
+        alias: 'chat',
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('LLM.stream() 父级取消触发提前 EOF 与 TypeError: terminated 均归因为 aborted（P1-2）', async () => {
+    const cfg = config()
+    cfg.max_retries = 0
+    const encoder = new TextEncoder()
+
+    // 1. 父取消导致流提前关闭（无 [DONE]）
+    const abortCtrl1 = new AbortController()
+    const eofOnAbortFetch = vi.fn<typeof fetch>(async () => {
+      let sent = false
+      const stream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          if (!sent) {
+            sent = true
+            ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"a"}}]}\n\n'))
+            return
+          }
+          abortCtrl1.abort()
+          ctrl.close()
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    })
+    await expect(
+      drain(client(eofOnAbortFetch, cfg).stream({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], signal: abortCtrl1.signal })),
+    ).rejects.toMatchObject({
+      code: 'aborted',
+      provider: 'p',
+      alias: 'chat',
+    })
+
+    // 2. 父取消导致流抛 TypeError('terminated')
+    const abortCtrl2 = new AbortController()
+    const termOnAbortFetch = vi.fn<typeof fetch>(async () => {
+      let sent = false
+      const stream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          if (!sent) {
+            sent = true
+            ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"a"}}]}\n\n'))
+            return
+          }
+          abortCtrl2.abort()
+          return Promise.reject(new TypeError('terminated'))
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    })
+    await expect(
+      drain(client(termOnAbortFetch, cfg).stream({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], signal: abortCtrl2.signal })),
+    ).rejects.toMatchObject({
+      code: 'aborted',
+      provider: 'p',
+      alias: 'chat',
+    })
+  })
+
+  it('streamError.detail 与 ping() 兜底异常均脱敏 API Key 与预签名 URL 查询串（P1-3）', async () => {
+    const customSecret = 'my-custom-provider-secret-999'
+    const ctx = {
+      provider: 'p',
+      alias: 'chat',
+      apiKey: customSecret,
+      secrets: ['header-tok-secret-1234'],
+      timeoutMs: 10000,
+    }
+
+    // 1. type 字段含自定义密钥、sk- 与预签名 URL
+    const errFromType = streamError(
+      {
+        type: `auth_err ${customSecret} sk-secret-abcdef123456 https://gw.test/v1?key=qskey999999&X-Amz-Signature=deadbeef9999`,
+        message: 'failed',
+      },
+      ctx,
+    )
+    expect(errFromType.detail).toBeDefined()
+    expect(errFromType.detail).not.toContain(customSecret)
+    expect(errFromType.detail).not.toContain('sk-secret-abcdef123456')
+    expect(errFromType.detail).not.toContain('qskey999999')
+    expect(errFromType.detail).not.toContain('deadbeef9999')
+    expect(errFromType.detail).toContain('https://gw.test/v1')
+
+    // 2. 仅有 code 字段且含预签名 URL、token 与超长内容（截断到 160）
+    const errFromCode = streamError(
+      {
+        code: `https://r2.example/media?X-Amz-Signature=sigsecret1234&token=tok_secret_88888 ${'x'.repeat(240)}`,
+        message: 'failed',
+      },
+      ctx,
+    )
+    expect(errFromCode.detail).toBeDefined()
+    expect(errFromCode.detail).not.toContain('sigsecret1234')
+    expect(errFromCode.detail).not.toContain('tok_secret_88888')
+    expect(errFromCode.detail!.length).toBeLessThanOrEqual(161)
+
+    // 3. ping() 捕获异常时纵深脱敏密钥与 URL 查询串
+    const cfg = config()
+    cfg.providers[0]!.api_key = customSecret
+    const llm = new LLM({
+      store: {
+        async read() {
+          throw new Error(
+            `kv error for https://cdn.example/f?X-Amz-Signature=pingSig999999&key=pingKey999999 with sk-ping-secret-12345678`,
+          )
+        },
+        async write() {},
+        async compareAndWrite() {
+          return 'written'
+        },
+      },
+      logger,
+    })
+    const pingRes = await llm.ping()
+    expect(pingRes.ok).toBe(false)
+    expect(pingRes.error).toContain('https://cdn.example/f')
+    expect(pingRes.error).not.toContain('pingSig999999')
+    expect(pingRes.error).not.toContain('pingKey999999')
+    expect(pingRes.error).not.toContain('sk-ping-secret-12345678')
+  })
+
+  it('generateImage 与 editImage 在发请求前即拦截 size: 00x00 与超大维度 1e20（P2-5）', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+    const llm = client(fetchMock, multimodalConfig())
+
+    for (const bad of [{ size: '00x00' }, { size: '99999x99999' }, { width: 1e20, height: 512 }]) {
+      await expect(llm.generateImage({ prompt: 'cat', ...bad })).rejects.toMatchObject({ code: 'bad_request' })
+      await expect(
+        llm.editImage({ prompt: 'cat', image: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), ...bad }),
+      ).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

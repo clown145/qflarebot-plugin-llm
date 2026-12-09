@@ -2,9 +2,11 @@ import { createMockContext } from '@qqbot/sdk/testing'
 import type { PluginContext } from '@qqbot/sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDefaultConfig, CONFIG_KEY } from './config/defaults.js'
-import type { StoredConfig } from './config/types.js'
+import { LIMITS, type StoredConfig } from './config/types.js'
 import plugin from './index.js'
+import { bytesToBase64 } from './media.js'
 import { CONFIG_READ_FAILED } from './store.js'
+import type { WorkersAIModelInfo, WorkersAIService, WorkersAIStatus } from './workersAiBridge.js'
 
 function sample(): StoredConfig {
   const config = createDefaultConfig()
@@ -634,5 +636,479 @@ describe('上游模型列表的失败消息必须脱敏（P1-6）', () => {
     expect(response.status).toBe(502)
     const body = (await response.json()) as { error: string }
     expect(body.error).not.toContain(headerSecret)
+  })
+})
+
+describe('Workers AI 状态与多模态管理路由', () => {
+  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1])
+  const PNG_B64 = bytesToBase64(PNG_BYTES)
+  const MP3_BYTES = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x01, 0x02])
+  const MP3_B64 = bytesToBase64(MP3_BYTES)
+
+  function waiStatus(overrides: Partial<WorkersAIStatus> = {}): WorkersAIStatus {
+    return {
+      bound: true,
+      enabled: true,
+      allowArbitraryModels: true,
+      defaultTimeoutMs: 15000,
+      defaults: { chat: 'llama', image: 'flux', 'image-edit': '', stt: 'whisper', tts: 'melotts', embedding: '' },
+      enabledCount: { chat: 1, image: 1, 'image-edit': 0, stt: 1, tts: 1, embedding: 0 },
+      totalEnabled: 4,
+      ...overrides,
+    }
+  }
+
+  function waiModels(): WorkersAIModelInfo[] {
+    return [
+      {
+        alias: 'llama',
+        modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+        category: 'chat',
+        adapter: 'openai',
+        label: 'Llama 3.3 70B',
+        capabilities: ['text', 'tools'],
+        isDefault: true,
+        isPreset: true,
+      },
+    ]
+  }
+
+  function withWorkersAI(base: PluginContext<unknown>, svc: Partial<WorkersAIService> | 'throw'): PluginContext<unknown> {
+    return {
+      ...base,
+      service<T>(name: string): T {
+        if (svc === 'throw' || name !== 'workers-ai') {
+          throw new Error(`插件 llm 无法获取服务 ${name}`)
+        }
+        return {
+          contractVersion: 1,
+          status: vi.fn(async () => waiStatus()),
+          listModels: vi.fn(async () => waiModels()),
+          resolve: vi.fn(),
+          chat: vi.fn(),
+          generateImage: vi.fn(),
+          editImage: vi.fn(),
+          transcribe: vi.fn(),
+          speak: vi.fn(),
+          ping: vi.fn(async (opts) => ({
+            ok: true,
+            category: opts?.category ?? 'chat',
+            model: opts?.model ?? '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+            latency_ms: 15,
+            detail: 'workers-ai pong',
+          })),
+          ...svc,
+        } as unknown as T
+      },
+    } as unknown as PluginContext<unknown>
+  }
+
+  it('GET /api/meta 返回 model_kinds 与 media_max_bytes', async () => {
+    const response = await call('/api/meta', 'GET')
+    const body = (await response.json()) as { model_kinds: string[]; limits: { media_max_bytes: number } }
+    expect(body.model_kinds).toEqual(['chat', 'image', 'image-edit', 'stt', 'tts'])
+    expect(body.limits.media_max_bytes).toBe(LIMITS.media_max_bytes)
+  })
+
+  it('GET /api/workers-ai：未安装/抛错、已就绪、未绑定/已停用、运行时异常四态', async () => {
+    // 未安装（ctx.service 抛错）
+    const absentCtx = withWorkersAI(createMockContext(plugin), 'throw')
+    const absentRes = await call('/api/workers-ai', 'GET', { ctx: absentCtx })
+    expect(absentRes.status).toBe(200)
+    await expect(absentRes.json()).resolves.toMatchObject({
+      ok: true,
+      installed: false,
+      ready: false,
+      status: null,
+      models: [],
+    })
+
+    // 已安装且就绪
+    const readyCtx = withWorkersAI(createMockContext(plugin), {})
+    const readyRes = await call('/api/workers-ai', 'GET', { ctx: readyCtx })
+    expect(readyRes.status).toBe(200)
+    await expect(readyRes.json()).resolves.toMatchObject({
+      ok: true,
+      installed: true,
+      ready: true,
+      status: { bound: true, enabled: true },
+      models: [{ alias: 'llama', category: 'chat' }],
+    })
+
+    // 已安装但未绑定 / 已停用
+    for (const override of [{ bound: false, enabled: true }, { bound: true, enabled: false }]) {
+      const notReadyCtx = withWorkersAI(createMockContext(plugin), {
+        status: vi.fn(async () => waiStatus(override)),
+      })
+      const res = await call('/api/workers-ai', 'GET', { ctx: notReadyCtx })
+      expect(res.status).toBe(200)
+      await expect(res.json()).resolves.toMatchObject({
+        ok: true,
+        installed: true,
+        ready: false,
+        status: override,
+      })
+    }
+
+    // status() 抛错时降级为 installed:true, ready:false
+    const errCtx = withWorkersAI(createMockContext(plugin), {
+      status: vi.fn(async () => {
+        throw new Error('status rpc boom')
+      }),
+    })
+    const errRes = await call('/api/workers-ai', 'GET', { ctx: errCtx })
+    expect(errRes.status).toBe(200)
+    await expect(errRes.json()).resolves.toMatchObject({
+      ok: true,
+      installed: true,
+      ready: false,
+      reason: 'status rpc boom',
+      status: null,
+      models: [],
+    })
+  })
+
+  it('PUT /api/config 持久化模型 kind、各类默认别名与 workers_ai_models，并拦截非法形状', async () => {
+    const ctx = await seeded()
+    const putRes = await call('/api/config', 'PUT', {
+      ctx,
+      body: {
+        version: 1,
+        config: {
+          providers: [{ id: 'p', name: 'P', protocol: 'openai', base_url: 'https://api.test/v1', enabled: true }],
+          models: [
+            { alias: 'chat', provider: 'p', model: 'gpt-4o', enabled: true },
+            { alias: 'draw', provider: 'p', model: 'dall-e-3', kind: 'image', enabled: true },
+            { alias: 'edit', provider: 'p', model: 'gpt-image-1', kind: 'image-edit', enabled: true },
+            { alias: 'stt', provider: 'p', model: 'whisper-1', kind: 'stt', enabled: true },
+            { alias: 'tts', provider: 'p', model: 'tts-1', kind: 'tts', enabled: true },
+          ],
+          default_model: 'chat',
+          default_image_model: 'draw',
+          default_image_edit_model: 'edit',
+          default_stt_model: 'stt',
+          default_tts_model: 'tts',
+          workers_ai_models: [
+            { alias: 'cf-chat', target: '@cf/meta/llama-3.3-70b', kind: 'chat', label: 'CF Llama', capabilities: ['text', 'image'], enabled: true },
+          ],
+          request_timeout_ms: 15000,
+          max_retries: 1,
+        },
+      },
+    })
+    expect(putRes.status).toBe(200)
+
+    const getRes = await call('/api/config', 'GET', { ctx })
+    const data = (await getRes.json()) as { config: StoredConfig }
+    expect(data.config.models.map((m) => [m.alias, m.kind])).toEqual([
+      ['chat', undefined],
+      ['draw', 'image'],
+      ['edit', 'image-edit'],
+      ['stt', 'stt'],
+      ['tts', 'tts'],
+    ])
+    expect(data.config.default_image_model).toBe('draw')
+    expect(data.config.default_image_edit_model).toBe('edit')
+    expect(data.config.default_stt_model).toBe('stt')
+    expect(data.config.default_tts_model).toBe('tts')
+    expect(data.config.workers_ai_models).toEqual([
+      { alias: 'cf-chat', target: '@cf/meta/llama-3.3-70b', kind: 'chat', label: 'CF Llama', capabilities: ['text', 'image'], enabled: true },
+    ])
+
+    // workers_ai_models 非数组 / 含非对象返回 400
+    const badRes = await call('/api/config', 'PUT', {
+      ctx,
+      body: {
+        version: 2,
+        config: {
+          providers: [],
+          models: [],
+          default_model: '',
+          workers_ai_models: [null],
+          request_timeout_ms: 15000,
+          max_retries: 1,
+        },
+      },
+    })
+    expect(badRes.status).toBe(400)
+  })
+
+  it('POST /api/test 支持测试 Workers AI 绑定别名', async () => {
+    const cfg = sample()
+    cfg.workers_ai_models = [
+      { alias: 'cf-chat', target: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', kind: 'chat', enabled: true },
+    ]
+    const base = await seeded(cfg)
+
+    const okRes = await call('/api/test', 'POST', {
+      ctx: withWorkersAI(base, {}),
+      body: { target: { alias: 'cf-chat' } },
+    })
+    expect(okRes.status).toBe(200)
+    await expect(okRes.json()).resolves.toMatchObject({
+      ok: true,
+      result: { ok: true, alias: 'cf-chat', provider: 'workers-ai', text: 'workers-ai pong' },
+    })
+
+    const missingRes = await call('/api/test', 'POST', {
+      ctx: withWorkersAI(base, 'throw'),
+      body: { target: { alias: 'cf-chat' } },
+    })
+    expect(missingRes.status).toBe(200)
+    await expect(missingRes.json()).resolves.toMatchObject({
+      ok: true,
+      result: { ok: false, alias: 'cf-chat', provider: 'workers-ai' },
+    })
+  })
+
+  it('POST /api/test-media 覆盖 image / image-edit / stt / tts 四类测试、非法 kind 400 与超大请求体 413', async () => {
+    const cfg = sample()
+    cfg.models = [
+      { alias: 'chat', provider: 'p', model: 'gpt-4o', enabled: true },
+      { alias: 'draw', provider: 'p', model: 'dall-e-3', kind: 'image', enabled: true },
+      { alias: 'edit', provider: 'p', model: 'gpt-image-1', kind: 'image-edit', enabled: true },
+      { alias: 'stt', provider: 'p', model: 'whisper-1', kind: 'stt', enabled: true },
+      { alias: 'tts', provider: 'p', model: 'tts-1', kind: 'tts', enabled: true },
+    ]
+    cfg.default_image_model = 'draw'
+    cfg.default_image_edit_model = 'edit'
+    cfg.default_stt_model = 'stt'
+    cfg.default_tts_model = 'tts'
+    const ctx = await seeded(cfg)
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url) => {
+      const target = String(url)
+      if (target.endsWith('/images/generations') || target.endsWith('/images/edits')) {
+        return Response.json({ data: [{ b64_json: PNG_B64 }] })
+      }
+      if (target.endsWith('/audio/transcriptions')) {
+        return Response.json({ text: '识别结果', language: 'zh' })
+      }
+      if (target.endsWith('/audio/speech')) {
+        return new Response(MP3_BYTES, { status: 200, headers: { 'content-type': 'audio/mpeg' } })
+      }
+      return new Response('not found', { status: 404 })
+    }))
+
+    // 1. image
+    const imgRes = await call('/api/test-media', 'POST', {
+      ctx,
+      body: { kind: 'image', alias: 'draw', prompt: 'a cute fox', size: '1024x1024' },
+    })
+    expect(imgRes.status).toBe(200)
+    await expect(imgRes.json()).resolves.toMatchObject({
+      ok: true,
+      kind: 'image',
+      result: { alias: 'draw', contentType: 'image/png', base64: PNG_B64 },
+    })
+
+    // 2. image-edit
+    const editRes = await call('/api/test-media', 'POST', {
+      ctx,
+      body: { kind: 'image-edit', alias: 'edit', prompt: 'add scarf', image: `data:image/png;base64,${PNG_B64}` },
+    })
+    expect(editRes.status).toBe(200)
+    await expect(editRes.json()).resolves.toMatchObject({
+      ok: true,
+      kind: 'image-edit',
+      result: { alias: 'edit', contentType: 'image/png', base64: PNG_B64 },
+    })
+
+    // 3. stt
+    const sttRes = await call('/api/test-media', 'POST', {
+      ctx,
+      body: { kind: 'stt', alias: 'stt', audio: MP3_B64, language: 'zh' },
+    })
+    expect(sttRes.status).toBe(200)
+    await expect(sttRes.json()).resolves.toMatchObject({
+      ok: true,
+      kind: 'stt',
+      result: { alias: 'stt', text: '识别结果', language: 'zh' },
+    })
+
+    // 4. tts
+    const ttsRes = await call('/api/test-media', 'POST', {
+      ctx,
+      body: { kind: 'tts', alias: 'tts', text: '你好', voice: 'nova', format: 'mp3', speed: 1 },
+    })
+    expect(ttsRes.status).toBe(200)
+    await expect(ttsRes.json()).resolves.toMatchObject({
+      ok: true,
+      kind: 'tts',
+      result: { alias: 'tts', contentType: 'audio/mpeg', base64: MP3_B64 },
+    })
+
+    // 非法 kind -> 400
+    const badKind = await call('/api/test-media', 'POST', {
+      ctx,
+      body: { kind: 'video', prompt: 'x' },
+    })
+    expect(badKind.status).toBe(400)
+
+    // 超过 9 MiB 但不超过 17 MiB 的 image + mask 改图测试载荷应正常通过（P1-9）
+    expect(LIMITS.media_test_body_max_bytes).toBe(17 * 1024 * 1024)
+    const bigPng = new Uint8Array(4 * 1024 * 1024)
+    bigPng.set(PNG_BYTES, 0)
+    const bigPngB64 = bytesToBase64(bigPng) // ~5.33 MiB each -> image + mask > 10.6 MiB
+    const largeEditRes = await call('/api/test-media', 'POST', {
+      ctx,
+      body: {
+        kind: 'image-edit',
+        alias: 'edit',
+        prompt: 'replace bg',
+        image: `data:image/png;base64,${bigPngB64}`,
+        mask: `data:image/png;base64,${bigPngB64}`,
+      },
+    })
+    expect(largeEditRes.status).toBe(200)
+
+    // 超过 media_test_body_max_bytes (17 MiB) -> 413
+    const oversized = await call('/api/test-media', 'POST', {
+      ctx,
+      body: { kind: 'stt', audio: 'A'.repeat(LIMITS.media_test_body_max_bytes + 64) },
+    })
+    expect(oversized.status).toBe(413)
+  })
+})
+
+describe('Round-2 回归：/api/upstream-models 自定义头去重与读取响应体超时 504（P1-10 / P2-8）', () => {
+  it('/api/upstream-models 过滤 X-Goog-Api-Key 且不产生重复的 Anthropic-Version / Accept（P1-10）', async () => {
+    const ctx = await seeded()
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: 'claude-sonnet-4-5' }] }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const response = await call('/api/upstream-models', 'POST', {
+      ctx,
+      body: {
+        provider: {
+          id: 'ant',
+          protocol: 'anthropic',
+          base_url: 'https://api.anthropic.com/v1',
+          api_key: 'sk-ant-key',
+          enabled: true,
+          headers: {
+            'Anthropic-Version': '2024-06-01',
+            Accept: 'application/vnd.ant+json',
+            'X-Goog-Api-Key': 'should-be-dropped',
+            'X-Trace': '1',
+            'x-trace': '2',
+          },
+        },
+      },
+    })
+    expect(response.status).toBe(200)
+    const sent = new Headers(fetchMock.mock.calls[0]?.[1]?.headers)
+    expect(sent.get('anthropic-version')).toBe('2024-06-01')
+    expect(sent.get('accept')).toBe('application/vnd.ant+json')
+    expect(sent.get('x-goog-api-key')).toBeNull()
+    expect(sent.get('x-trace')).toBe('2')
+    expect(sent.get('x-api-key')).toBe('sk-ant-key')
+  })
+
+  it('/api/upstream-models 在 readJsonLimited 阶段超时返回 HTTP 504（P2-8）', async () => {
+    vi.useFakeTimers()
+    try {
+      const ctx = await seeded()
+      vi.stubGlobal(
+        'fetch',
+        vi.fn<typeof fetch>(async (_url, init) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener('abort', () => {
+                controller.error(new DOMException('Aborted', 'AbortError'))
+              })
+            },
+          })
+          return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } })
+        }),
+      )
+
+      const pending = call('/api/upstream-models', 'POST', {
+        ctx,
+        body: { provider: { id: 'p', protocol: 'openai', base_url: 'https://api.test/v1', enabled: true } },
+      })
+      await vi.advanceTimersByTimeAsync(15_050)
+      const response = await pending
+      expect(response.status).toBe(504)
+      await expect(response.json()).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining('超时'),
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('GET /api/workers-ai 异常 reason 脱敏预签名 URL 与 API Key（P1-3）', async () => {
+    const base = createMockContext(plugin)
+    const ctx = {
+      ...base,
+      service<T>(name: string): T {
+        if (name !== 'workers-ai') throw new Error(`unexpected ${name}`)
+        return {
+          contractVersion: 1,
+          status: vi.fn(async () => {
+            throw new Error(
+              'status failed for https://r2.example/x?X-Amz-Signature=sig999999999&token=tok999999999 sk-route-secret-123456',
+            )
+          }),
+          listModels: vi.fn(async () => []),
+        } as unknown as T
+      },
+    } as unknown as PluginContext<unknown>
+
+    const res = await call('/api/workers-ai', 'GET', { ctx })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { ok: boolean; ready: boolean; reason?: string }
+    expect(body.ok).toBe(true)
+    expect(body.ready).toBe(false)
+    expect(body.reason).toContain('https://r2.example/x')
+    expect(body.reason).not.toContain('sig999999999')
+    expect(body.reason).not.toContain('tok999999999')
+    expect(body.reason).not.toContain('sk-route-secret-123456')
+  })
+
+  it('POST /api/test-media 捕获 workers-ai 报错时剥离预签名 URL 查询串与凭据（P1-3）', async () => {
+    const cfg = sample()
+    cfg.workers_ai_models = [{ alias: 'wai-img', target: 'flux', kind: 'image', enabled: true }]
+    cfg.default_image_model = 'wai-img'
+    const base = await seeded(cfg)
+    const ctx = {
+      ...base,
+      service<T>(name: string): T {
+        if (name !== 'workers-ai') throw new Error(`unexpected ${name}`)
+        return {
+          contractVersion: 1,
+          status: vi.fn(async () => ({
+            bound: true,
+            enabled: true,
+            allowArbitraryModels: true,
+            defaultTimeoutMs: 15000,
+            defaults: { chat: '', image: 'flux', 'image-edit': '', stt: '', tts: '', embedding: '' },
+            enabledCount: { chat: 0, image: 1, 'image-edit': 0, stt: 0, tts: 0, embedding: 0 },
+            totalEnabled: 1,
+          })),
+          listModels: vi.fn(async () => []),
+          generateImage: vi.fn(async () => {
+            throw Object.assign(
+              new Error('download failed https://r2.example/in.png?X-Amz-Signature=amzsig123456&token=toksecret7777'),
+              { code: 'upstream', detail: 'key=sk-wai-secret-12345678' },
+            )
+          }),
+        } as unknown as T
+      },
+    } as unknown as PluginContext<unknown>
+
+    const res = await call('/api/test-media', 'POST', {
+      ctx,
+      body: { kind: 'image', alias: 'wai-img', prompt: 'cat' },
+    })
+    expect(res.status).toBe(502)
+    const body = (await res.json()) as { ok: boolean; error: string }
+    expect(body.ok).toBe(false)
+    expect(body.error).toContain('https://r2.example/in.png')
+    expect(body.error).not.toContain('amzsig123456')
+    expect(body.error).not.toContain('toksecret7777')
+    expect(body.error).not.toContain('sk-wai-secret-12345678')
   })
 })

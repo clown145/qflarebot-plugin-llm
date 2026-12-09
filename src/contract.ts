@@ -7,6 +7,23 @@
 
 export type Capability = 'text' | 'image' | 'audio' | 'tools' | 'json' | 'reasoning'
 
+/** 模型任务类型；未配置的老模型默认归为 'chat' */
+export type ModelKind = 'chat' | 'image' | 'image-edit' | 'stt' | 'tts'
+
+/**
+ * 二进制媒体输入（改图 / 语音识别用，不依赖 R2）：
+ * - `Uint8Array` / `ArrayBuffer`
+ * - `string`：`https://` 或 `http://` 开头按远程 URL 处理（仅放行公网 HTTPS），其余按 Base64 / Data URI 处理
+ * - 显式对象：`{ base64 }` / `{ url }` / `{ bytes }`
+ */
+export type BinaryInput =
+  | Uint8Array
+  | ArrayBuffer
+  | string
+  | { base64: string; contentType?: string; filename?: string }
+  | { url: string; contentType?: string; filename?: string }
+  | { bytes: Uint8Array | ArrayBuffer; contentType?: string; filename?: string }
+
 /** 多模态内容片段。文本之外的片段只在模型声明了对应能力时才有意义 */
 export type ContentPart =
   | { type: 'text'; text: string }
@@ -226,10 +243,150 @@ export type StreamEvent =
   | ({ type: 'reasoning_signature' } & ReasoningSignature)
   | { type: 'done'; result: ChatResult }
 
+export interface ImageGenRequest {
+  /** 模型别名；省略时用配置里的 default_image_model */
+  model?: string
+  prompt: string
+  negative_prompt?: string
+  /** OpenAI 风格尺寸（如 '1024x1024'）；未传 width/height 时自动拆解 */
+  size?: string
+  width?: number
+  height?: number
+  /** 宽高比（如 '1:1' / '16:9'），适用于 Gemini / Imagen 等 */
+  aspect_ratio?: string
+  /** 生成张数（默认 1，1–4） */
+  n?: number
+  quality?: string
+  style?: string
+  steps?: number
+  guidance?: number
+  seed?: number
+  timeout_ms?: number
+  signal?: AbortSignal
+  /** 透传额外上游字段；核心字段不会被覆盖 */
+  extra_body?: Record<string, unknown>
+}
+
+export interface GeneratedImage {
+  /** 纯 Base64（不含 data:...;base64, 前缀） */
+  base64: string
+  contentType: string
+  byteSize: number
+  revised_prompt?: string
+}
+
+export interface ImageGenResult {
+  /** 主图（与 images[0] 一致，方便单图调用方直接取用） */
+  base64: string
+  contentType: string
+  byteSize: number
+  /** 全部生成的图片（至少 1 张） */
+  images: GeneratedImage[]
+  revised_prompt?: string
+  /** 多模态图像模型（如 Gemini）同时返回的文字说明 */
+  text?: string
+  alias: string
+  provider: string
+  model: string
+  latency_ms: number
+}
+
+export interface ImageEditRequest {
+  /** 模型别名；省略时用配置里的 default_image_edit_model */
+  model?: string
+  prompt: string
+  image: BinaryInput
+  mask?: BinaryInput
+  negative_prompt?: string
+  size?: string
+  width?: number
+  height?: number
+  aspect_ratio?: string
+  n?: number
+  strength?: number
+  steps?: number
+  guidance?: number
+  seed?: number
+  timeout_ms?: number
+  signal?: AbortSignal
+  extra_body?: Record<string, unknown>
+}
+
+export interface TranscribeSegment {
+  id?: number
+  start?: number
+  end?: number
+  text: string
+}
+
+export interface TranscribeRequest {
+  /** 模型别名；省略时用配置里的 default_stt_model */
+  model?: string
+  audio: BinaryInput
+  language?: string
+  prompt?: string
+  temperature?: number
+  /** 透传给支持 VAD 的后端（如 Workers AI Whisper Turbo） */
+  vad_filter?: boolean
+  timeout_ms?: number
+  signal?: AbortSignal
+  extra_body?: Record<string, unknown>
+}
+
+export interface TranscribeResult {
+  text: string
+  language?: string
+  duration?: number
+  segments?: TranscribeSegment[]
+  alias: string
+  provider: string
+  model: string
+  latency_ms: number
+}
+
+export interface SpeakRequest {
+  /** 模型别名；省略时用配置里的 default_tts_model */
+  model?: string
+  text: string
+  /** 音色 / 说话人（OpenAI voice、Workers AI Aura speaker） */
+  voice?: string
+  /** 语言代码（如 'zh' / 'en'，Workers AI MeloTTS lang） */
+  lang?: string
+  /** 输出音频格式（如 'mp3' / 'opus' / 'aac' / 'flac' / 'wav' / 'pcm'） */
+  format?: string
+  /** 语速（如 OpenAI 0.25–4.0） */
+  speed?: number
+  timeout_ms?: number
+  signal?: AbortSignal
+  extra_body?: Record<string, unknown>
+}
+
+export interface SpeakResult {
+  /** 纯 Base64（不含 data:...;base64, 前缀） */
+  base64: string
+  contentType: string
+  byteSize: number
+  alias: string
+  provider: string
+  model: string
+  latency_ms: number
+}
+
+export interface ListModelsOptions {
+  /** 只列指定任务类型的别名；省略且 all 不为 true 时默认只列 'chat'（与既有调用方兼容） */
+  kind?: ModelKind
+  /** 为 true 时返回全部任务类型的可用别名 */
+  all?: boolean
+}
+
 export interface ModelInfo {
   alias: string
   provider: string
   model: string
+  /** 模型任务类型；老模型默认为 'chat' */
+  kind?: ModelKind
+  /** 来源：外部 HTTP 供应商（默认省略或 'provider'）或桥接自 workers-ai 插件 */
+  source?: 'provider' | 'workers-ai'
   capabilities: Capability[]
   /** 输入上下文上限（tokens），未知时不返回 */
   context_window?: number
@@ -259,12 +416,20 @@ export interface PingResult {
 
 export interface LLMService {
   readonly contractVersion: 1
-  /** 只列启用且供应商启用的别名 */
-  listModels(): Promise<ModelInfo[]>
-  /** 不发起请求，只解析别名；不含 key / base_url */
-  resolve(alias?: string): Promise<ResolvedModel>
+  /**
+   * 列出当前可用的模型别名。
+   * 默认只列对话模型（'chat'），避免既有调用方（如 agent）把画图/语音别名当成聊天模型；
+   * 传入 `{ kind }` 可按任务类型查询，传入 `{ all: true }` 返回全部类型。
+   */
+  listModels(opts?: ListModelsOptions): Promise<ModelInfo[]>
+  /** 不发起请求，只解析别名；不含 key / base_url。省略 alias 时取对应 kind 的默认别名 */
+  resolve(alias?: string, opts?: { kind?: ModelKind }): Promise<ResolvedModel>
   chat(req: ChatRequest): Promise<ChatResult>
   stream(req: ChatRequest): AsyncIterable<StreamEvent>
+  generateImage(req: ImageGenRequest): Promise<ImageGenResult>
+  editImage(req: ImageEditRequest): Promise<ImageGenResult>
+  transcribe(req: TranscribeRequest): Promise<TranscribeResult>
+  speak(req: SpeakRequest): Promise<SpeakResult>
   /** 管理页与健康检查用：发一条极小的请求 */
   ping(opts?: { alias?: string; provider?: string }): Promise<PingResult>
 }

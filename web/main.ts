@@ -10,10 +10,12 @@ import { renderOverview } from './views/overview.js'
 import { renderService, resetServiceState } from './views/service.js'
 import { renderSettings, resetSettingsDraft } from './views/settings.js'
 import { renderUsage } from './views/usage.js'
+import { renderWorkersAI, resetWorkersAIState } from './views/workersAi.js'
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: 'overview', label: '概览' },
   { id: 'service', label: '模型服务' },
+  { id: 'workers-ai', label: 'Workers AI' },
   { id: 'settings', label: '设置' },
   { id: 'usage', label: '用法' },
 ]
@@ -289,6 +291,7 @@ function render(): void {
 
   if (state.activeTab === 'overview') renderOverview(main, goTab)
   else if (state.activeTab === 'service') renderService(main, render)
+  else if (state.activeTab === 'workers-ai') renderWorkersAI(main, render)
   else if (state.activeTab === 'settings') renderSettings(main, render)
   else renderUsage(main)
 
@@ -315,6 +318,7 @@ async function load(): Promise<void> {
     clearPending()
     resetServiceState()
     resetSettingsDraft()
+    resetWorkersAIState()
     render()
   } catch (err) {
     resetPageCache()
@@ -383,6 +387,16 @@ function importConfig(): void {
         target.providers = imported.providers.map((provider) => clone(provider))
         target.models = imported.models.map((model) => clone(model))
         target.default_model = imported.default_model
+        if (imported.default_image_model) target.default_image_model = imported.default_image_model
+        else delete target.default_image_model
+        if (imported.default_image_edit_model) target.default_image_edit_model = imported.default_image_edit_model
+        else delete target.default_image_edit_model
+        if (imported.default_stt_model) target.default_stt_model = imported.default_stt_model
+        else delete target.default_stt_model
+        if (imported.default_tts_model) target.default_tts_model = imported.default_tts_model
+        else delete target.default_tts_model
+        if (imported.workers_ai_models?.length) target.workers_ai_models = imported.workers_ai_models.map((item) => clone(item))
+        else delete target.workers_ai_models
         target.request_timeout_ms = imported.request_timeout_ms
         target.max_retries = imported.max_retries
       },
@@ -392,6 +406,7 @@ function importConfig(): void {
     clearPending()
     resetServiceState()
     resetSettingsDraft()
+    resetWorkersAIState()
     render()
   })
   input.click()

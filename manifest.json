@@ -6,7 +6,9 @@
     "net",
     "kv"
   ],
-  "depends": {},
+  "depends": {
+    "workers-ai": "optional"
+  },
   "conflicts": [],
   "commands": [
     {
@@ -15,7 +17,8 @@
       "usage": "/llm [use <序号或别名>]",
       "aliases": [
         "llm 模型"
-      ]
+      ],
+      "permission": "bot_admin"
     }
   ],
   "regex": [],
@@ -50,6 +53,16 @@
     },
     {
       "method": "POST",
+      "path": "/api/test-media",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workers-ai",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
       "path": "/api/upstream-models",
       "auth": "admin"
     }
@@ -60,7 +73,7 @@
   ],
   "durableObjects": [],
   "displayName": "LLM 接口",
-  "description": "统一管理大模型供应商与模型别名，向其他插件提供 llm 服务（含工具调用与多模态透传）；不含聊天逻辑",
+  "description": "统一管理大模型供应商与模型别名，向其他插件提供对话、文生图、改图、语音识别与语音合成服务，可选桥接 workers-ai",
   "ui": {
     "path": "/ui/",
     "title": "LLM 接口"

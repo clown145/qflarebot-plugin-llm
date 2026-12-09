@@ -1,12 +1,13 @@
 import type { ChatMessage, ChatRequest, ContentPart, FinishReason, MessageContent, ThoughtSignature, ToolCall, ToolDefinition, Usage } from '../contract.js'
 import type { ProviderConfig } from '../config/types.js'
 import { LLMError } from '../errors.js'
+import { safeDetail } from '../http.js'
 import { asArray, asNumber, asString, isRecord } from '../json.js'
 import { readSSE } from '../sse.js'
-import { streamError, type UpstreamContext } from '../upstream.js'
+import { secretList, streamError, type UpstreamContext } from '../upstream.js'
 import * as thinking from './thinking.js'
 import type { BuildHooks, BuiltRequest, ParsedResponse, ParsedStreamEvent, ProtocolAdapter, StreamContext, Target } from './types.js'
-import { endpointUrl, mergeUsage, toParts, textOf } from './shared.js'
+import { endpointUrl, mergeCustomHeaders, mergeUsage, toParts, textOf } from './shared.js'
 
 /**
  * Google Gemini 原生协议（generativelanguage / Vertex 兼容网关同理）。
@@ -268,21 +269,14 @@ function toolConfig(choice: ChatRequest['tool_choice']): Record<string, unknown>
   return undefined // auto / 未传
 }
 
-function applyHeaders(headers: Record<string, string>, custom: Record<string, string> | undefined): void {
-  for (const [key, value] of Object.entries(custom ?? {})) {
-    if (GEMINI_MANAGED_HEADERS.has(key.toLowerCase())) continue
-    headers[key] = value
-  }
-}
-
-const GEMINI_MANAGED_HEADERS = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'x-goog-api-key', 'host', 'content-length', 'content-type'])
-
 function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks: BuildHooks = {}): BuiltRequest {
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    accept: stream ? 'text/event-stream' : 'application/json',
-  }
-  applyHeaders(headers, target.provider.headers)
+  const headers = mergeCustomHeaders(
+    {
+      'content-type': 'application/json',
+      accept: stream ? 'text/event-stream' : 'application/json',
+    },
+    target.provider.headers,
+  )
   if (target.provider.api_key) headers['x-goog-api-key'] = target.provider.api_key
 
   const mapped = mapMessages(request.messages)
@@ -395,12 +389,38 @@ function asFunctionCall(part: Record<string, unknown>): Record<string, unknown> 
   return isRecord(snake) ? snake : undefined
 }
 
-function parseResponse(json: unknown): ParsedResponse {
+function promptBlockError(json: Record<string, unknown>, upstream: UpstreamContext): LLMError | undefined {
+  const feedback = isRecord(json['promptFeedback'])
+    ? json['promptFeedback']
+    : isRecord(json['prompt_feedback'])
+      ? json['prompt_feedback']
+      : undefined
+  if (!feedback) return undefined
+  const reason = asString(feedback['blockReason']) || asString(feedback['block_reason'])
+  if (!reason) return undefined
+  const message = asString(feedback['blockReasonMessage']) || asString(feedback['block_reason_message'])
+  const summary = message ? `${reason}（${safeDetail(message, secretList(upstream), 160)}）` : reason
+  return new LLMError('bad_response', `请求被上游安全策略拦截：${summary}`, {
+    ...(upstream.provider ? { provider: upstream.provider } : {}),
+    ...(upstream.alias ? { alias: upstream.alias } : {}),
+    detail: reason,
+  })
+}
+
+function parseResponse(json: unknown, ctx?: StreamContext): ParsedResponse {
   if (!isRecord(json)) throw new Error('上游返回的不是 JSON 对象')
-  if (isRecord(json['error'])) throw streamError(json['error'], { provider: '', alias: '', timeoutMs: 0 })
+  const upstream = upstreamOf(ctx)
+  const error = json['error']
+  if (isRecord(error) || typeof error === 'string') {
+    throw streamError(isRecord(error) ? error : { message: error }, upstream)
+  }
   const candidates = asArray(json['candidates'])
   const candidate = isRecord(candidates[0]) ? candidates[0] : null
-  if (!candidate) throw new Error('上游没有返回 candidates')
+  if (!candidate) {
+    const blocked = promptBlockError(json, upstream)
+    if (blocked) throw blocked
+    throw new Error('上游没有返回 candidates')
+  }
   const content = isRecord(candidate['content']) ? candidate['content'] : {}
   const parts = asArray(content['parts'])
   let text = ''
@@ -518,8 +538,8 @@ function geminiUsage(raw: unknown): Usage | undefined {
 
 function upstreamOf(ctx: StreamContext | undefined): UpstreamContext {
   return {
-    provider: '',
-    alias: '',
+    provider: ctx?.provider ?? '',
+    alias: ctx?.alias ?? '',
     timeoutMs: 0,
     ...(ctx?.apiKey ? { apiKey: ctx.apiKey } : {}),
     ...(ctx?.secrets?.length ? { secrets: ctx.secrets } : {}),
@@ -557,9 +577,12 @@ async function* parseStream(
     const usage = geminiUsage(json['usage_metadata'] ?? json['usageMetadata'])
     if (usage) yield { type: 'usage', usage }
 
-    const candidates = asArray(json['candidates'])
+    const candidates = asArray(json['candidates']).filter(isRecord)
+    if (candidates.length === 0) {
+      const blocked = promptBlockError(json, upstream)
+      if (blocked) throw blocked
+    }
     for (const raw of candidates) {
-      if (!isRecord(raw)) continue
       const content = isRecord(raw['content']) ? raw['content'] : {}
       const parts = asArray(content['parts'])
       for (const partRaw of parts) {
@@ -651,8 +674,7 @@ function generateContentUrl(baseUrl: string, modelName: string, stream: boolean)
 }
 
 function buildListModels(provider: ProviderConfig): BuiltRequest {
-  const headers: Record<string, string> = { accept: 'application/json' }
-  applyHeaders(headers, provider.headers)
+  const headers = mergeCustomHeaders({ accept: 'application/json' }, provider.headers)
   if (provider.api_key) headers['x-goog-api-key'] = provider.api_key
   const base = provider.base_url.replace(/\/+$/, '')
   // Gemini 的模型列表在 /models（v1beta），带 generateContent 端点时退回上一级

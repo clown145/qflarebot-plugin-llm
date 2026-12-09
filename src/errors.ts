@@ -28,6 +28,20 @@ export class LLMError extends Error {
   }
 }
 
+/** 给缺少归因字段的 LLMError 补齐 provider / alias，保留原有 code / status / detail / cause */
+export function withErrorAttribution(err: LLMError, provider?: string, alias?: string): LLMError {
+  const nextProvider = err.provider ?? provider
+  const nextAlias = err.alias ?? alias
+  if (nextProvider === err.provider && nextAlias === err.alias) return err
+  return new LLMError(err.code, err.message, {
+    ...(nextProvider ? { provider: nextProvider } : {}),
+    ...(nextAlias ? { alias: nextAlias } : {}),
+    ...(err.status !== undefined ? { status: err.status } : {}),
+    ...(err.detail ? { detail: err.detail } : {}),
+    cause: err.cause ?? err,
+  })
+}
+
 export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }

@@ -1,6 +1,6 @@
 import type { LLMErrorCode } from './contract.js'
-import { isAbortError, LLMError } from './errors.js'
-import { parseRetryAfter, readTextLimited, redact, redactAll, safeDetail, truncate } from './http.js'
+import { isAbortError, LLMError, errorMessage } from './errors.js'
+import { parseRetryAfter, readTextLimited, safeDetail } from './http.js'
 import { isRecord } from './json.js'
 
 export interface UpstreamContext {
@@ -45,16 +45,28 @@ function messageFrom(body: unknown): string {
   return typeof direct === 'string' ? direct : ''
 }
 
+/** 读响应期间用于区分超时与调用方取消的状态源 */
+export interface AbortState {
+  timedOut(): boolean
+  parentAborted(): boolean
+}
+
 /** 把上游错误压成短消息；detail 里已经脱敏，日志和返回值都不会带 key */
 export async function upstreamError(
-  response: Response, ctx: UpstreamContext,
+  response: Response,
+  ctx: UpstreamContext,
+  abort?: AbortState,
 ): Promise<{ error: LLMError; rejection: UpstreamRejection }> {
   let text = ''
   try {
     text = await readTextLimited(response, 8192)
   } catch (err) {
-    // 读错误体期间连接被掐（常因超时/取消）：保留归因，别吞成状态码错误
-    if (isAbortError(err)) throw fetchError(err, ctx, false, false)
+    // 读错误体期间连接被掐（常因超时/取消）：保留 timeout / aborted 归因，别吞成状态码错误或误判成 network
+    const timedOut = abort?.timedOut() ?? false
+    const parentAborted = abort?.parentAborted() ?? false
+    if (parentAborted || timedOut || isAbortError(err)) {
+      throw fetchError(err, ctx, timedOut, parentAborted)
+    }
     text = ''
   }
   let body: unknown = null
@@ -86,7 +98,7 @@ export async function upstreamError(
  * 内容策略）全被吞掉。
  */
 /** apiKey + 自定义请求头里的所有凭据；保底塞一个 undefined，保证 pattern 匹配那一趟始终执行 */
-function secretList(ctx: UpstreamContext): ReadonlyArray<string | undefined> {
+export function secretList(ctx: UpstreamContext): ReadonlyArray<string | undefined> {
   const list: (string | undefined)[] = []
   if (ctx.apiKey) list.push(ctx.apiKey)
   for (const secret of ctx.secrets ?? []) {
@@ -105,11 +117,13 @@ export function streamError(error: unknown, ctx: UpstreamContext): LLMError {
   const code = typeof rawCode === 'string' ? rawCode : typeof rawCode === 'number' && Number.isFinite(rawCode) ? codeForStatus(rawCode) : ''
   const message = typeof record['message'] === 'string' ? record['message'] : ''
   const mapped = codeForStream(type || code)
-  const detail = safeDetail(message || type || (typeof rawCode === 'string' || typeof rawCode === 'number' ? String(rawCode) : '') || '上游流式返回错误', secretList(ctx), 400)
+  const secrets = secretList(ctx)
+  const detail = safeDetail(message || type || (typeof rawCode === 'string' || typeof rawCode === 'number' ? String(rawCode) : '') || '上游流式返回错误', secrets, 400)
+  const metaDetail = type || rawCode !== undefined ? safeDetail(type || String(rawCode), secrets, 160) : ''
   return new LLMError(mapped, detail, {
     provider: ctx.provider,
     alias: ctx.alias,
-    ...(type || rawCode !== undefined ? { detail: type || String(rawCode) } : {}),
+    ...(metaDetail ? { detail: metaDetail } : {}),
   })
 }
 
@@ -152,9 +166,8 @@ export function fetchError(err: unknown, ctx: UpstreamContext, timedOut: boolean
       cause: err,
     })
   }
-  // 精确替换所有凭据（apiKey 与自定义请求头的值）：network 分支过去只用模式匹配，
-  // 自建网关任意格式的 key（如 base_url?key=…）会被裸露在错误消息里
-  return new LLMError('network', `连接上游失败：${truncate(redactAll(err instanceof Error ? err.message : String(err), secretList(ctx)), 200)}`, {
+  // 剥离 URL 查询串并精确替换所有凭据（apiKey、自定义请求头值与 base_url 查询参数）
+  return new LLMError('network', `连接上游失败：${safeDetail(errorMessage(err), secretList(ctx), 200)}`, {
     provider: ctx.provider,
     alias: ctx.alias,
     cause: err,

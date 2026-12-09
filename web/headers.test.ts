@@ -11,6 +11,8 @@ describe('isManagedHeader', () => {
     expect(isManagedHeader('content-length')).toBe(true)
     expect(isManagedHeader('content-type')).toBe(true)
     expect(isManagedHeader('api-key')).toBe(true)
+    expect(isManagedHeader('x-goog-api-key')).toBe(true)
+    expect(isManagedHeader(' X-Goog-Api-Key ')).toBe(true)
   })
 
   it('展示类头不算受管', () => {
@@ -54,7 +56,7 @@ describe('headerIssues', () => {
   })
 
   it('受管头即使值不像密钥也是 error', () => {
-    const issues = headerIssues({ 'x-api-key': 'short' })
-    expect(issues.map((item) => item.level)).toEqual(['error'])
+    const issues = headerIssues({ 'x-api-key': 'short', 'x-goog-api-key': 'short' })
+    expect(issues.map((item) => item.level)).toEqual(['error', 'error'])
   })
 })

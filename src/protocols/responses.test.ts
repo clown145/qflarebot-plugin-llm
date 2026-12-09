@@ -206,4 +206,24 @@ describe('OpenAI Responses', () => {
     await officialLlm.chat({ ...greeting, cache_key: 'group:g1' })
     expect(JSON.parse(officialFetch.mock.calls[0]![1]!.body as string).prompt_cache_key).toBe('group:g1')
   })
+
+  it('屏蔽 X-Goog-Api-Key 受管头，并对大小写不同的 Accept 去重（P1-10）', async () => {
+    const customConfig = createDefaultConfig()
+    customConfig.providers = [{
+      ...provider,
+      headers: { 'X-Goog-Api-Key': 'evil', Accept: 'application/vnd.responses+json' },
+    }]
+    customConfig.models = [{ alias: 'chat', provider: 'p', model: 'm', enabled: true, max_tokens: 1024 }]
+    customConfig.default_model = 'chat'
+    customConfig.max_retries = 0
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(Response.json({
+      status: 'completed',
+      output: [outputMessage('ok')],
+    }))
+    const llm = new LLM({ store: fixedStore(customConfig), logger, fetch: fetchMock })
+    await llm.chat(greeting)
+    const headers = new Headers(fetchMock.mock.calls[0]![1]!.headers)
+    expect(headers.get('x-goog-api-key')).toBeNull()
+    expect(headers.get('accept')).toBe('application/vnd.responses+json')
+  })
 })

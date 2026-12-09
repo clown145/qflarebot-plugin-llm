@@ -1,5 +1,5 @@
-import type { Capability } from '../contract.js'
-import type { ModelConfig, ProviderConfig, ReasoningEffort, StoredConfig } from './types.js'
+import type { Capability, ModelKind } from '../contract.js'
+import type { ModelConfig, ProviderConfig, ReasoningEffort, StoredConfig, WorkersAIBinding } from './types.js'
 import { CAPABILITY_VALUES, LIMITS, isProtocolId } from './types.js'
 import { DEFAULT_TIMEOUT_MS } from './defaults.js'
 
@@ -65,7 +65,21 @@ export function normalizeProvider(raw: unknown, index: number): ProviderConfig {
   }
 }
 
-function capabilities(value: unknown): Capability[] | undefined {
+function modelKind(value: unknown): ModelKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed === 'chat') return undefined
+  // 保留非法字符串交给 validateConfig 报错，不静默吞掉
+  return trimmed as ModelKind
+}
+
+function bindingKind(value: unknown): ModelKind {
+  if (typeof value !== 'string') return 'chat'
+  const trimmed = value.trim()
+  return (trimmed || 'chat') as ModelKind
+}
+
+function capabilities(value: unknown, requireText = true): Capability[] | undefined {
   if (!Array.isArray(value)) return undefined
   const allowed = new Set<string>(CAPABILITY_VALUES)
   const out: Capability[] = []
@@ -74,27 +88,45 @@ function capabilities(value: unknown): Capability[] | undefined {
     if (!out.includes(item as Capability)) out.push(item as Capability)
   }
   if (!out.length) return undefined
-  if (!out.includes('text')) out.unshift('text')
+  if (requireText && !out.includes('text')) out.unshift('text')
   return out
 }
 
 export function normalizeModel(raw: unknown): ModelConfig {
   const item = isRecord(raw) ? raw : {}
+  const kind = modelKind(item['kind'])
+  const isChat = kind === undefined
   const maxTokens = numberOrUndefined(item['max_tokens'])
   const temperature = numberOrUndefined(item['temperature'])
   const contextWindow = numberOrUndefined(item['context_window'])
   const maxOutput = numberOrUndefined(item['max_output_tokens'])
-  const caps = capabilities(item['capabilities'])
+  const caps = capabilities(item['capabilities'], isChat)
   const effort = reasoningEffort(item['reasoning_effort'])
   return {
     alias: text(item['alias']),
     provider: text(item['provider']),
     model: text(item['model']),
+    ...(kind ? { kind } : {}),
     ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
     ...(temperature !== undefined ? { temperature } : {}),
     ...(effort ? { reasoning_effort: effort } : {}),
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
     ...(maxOutput !== undefined ? { max_output_tokens: maxOutput } : {}),
+    ...(caps ? { capabilities: caps } : {}),
+    enabled: typeof item['enabled'] === 'boolean' ? item['enabled'] : true,
+  }
+}
+
+export function normalizeWorkersAIBinding(raw: unknown): WorkersAIBinding {
+  const item = isRecord(raw) ? raw : {}
+  const kind = bindingKind(item['kind'])
+  const label = text(item['label'])
+  const caps = capabilities(item['capabilities'], kind === 'chat')
+  return {
+    alias: text(item['alias']),
+    target: text(item['target']),
+    kind,
+    ...(label ? { label } : {}),
     ...(caps ? { capabilities: caps } : {}),
     enabled: typeof item['enabled'] === 'boolean' ? item['enabled'] : true,
   }
@@ -110,6 +142,13 @@ export function normalizeConfig(raw: unknown): StoredConfig {
   const item = isRecord(raw) ? raw : {}
   const providers = Array.isArray(item['providers']) ? item['providers'].map(normalizeProvider) : []
   const models = Array.isArray(item['models']) ? item['models'].map(normalizeModel) : []
+  const workersAiModels = Array.isArray(item['workers_ai_models'])
+    ? item['workers_ai_models'].map(normalizeWorkersAIBinding)
+    : []
+  const defaultImage = text(item['default_image_model'])
+  const defaultImageEdit = text(item['default_image_edit_model'])
+  const defaultStt = text(item['default_stt_model'])
+  const defaultTts = text(item['default_tts_model'])
   const version = numberOrUndefined(item['version'])
   const timeout = numberOrUndefined(item['request_timeout_ms'])
   const retries = numberOrUndefined(item['max_retries'])
@@ -120,6 +159,11 @@ export function normalizeConfig(raw: unknown): StoredConfig {
     providers,
     models,
     default_model: text(item['default_model']),
+    ...(defaultImage ? { default_image_model: defaultImage } : {}),
+    ...(defaultImageEdit ? { default_image_edit_model: defaultImageEdit } : {}),
+    ...(defaultStt ? { default_stt_model: defaultStt } : {}),
+    ...(defaultTts ? { default_tts_model: defaultTts } : {}),
+    ...(workersAiModels.length ? { workers_ai_models: workersAiModels } : {}),
     // 老配置里可能存着 25000/28000：保留原值（validateConfig 会 warn），实际调用时由 service 压到 call_timeout_max
     request_timeout_ms: clampTimeout(timeout ?? DEFAULT_TIMEOUT_MS),
     max_retries: clampRetries(retries ?? 1),

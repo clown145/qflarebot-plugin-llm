@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { createDefaultConfig } from './config/defaults.js'
 import { normalizeConfig } from './config/normalize.js'
-import { resolveTarget } from './config/resolve.js'
+import { listModels, resolveAnyTarget, resolveTarget } from './config/resolve.js'
 import { mergeSecrets, toPublicConfig } from './config/secrets.js'
-import type { StoredConfig } from './config/types.js'
+import { modelKindOf, type StoredConfig } from './config/types.js'
 import { validateConfig, isPrivateHost, checkBaseUrl, isMetadataHost } from './config/validate.js'
 import { validateChatRequest } from './request.js'
 
@@ -161,6 +161,12 @@ describe('validateConfig', () => {
     expect(errors.some((item) => item.path.endsWith('max_output_tokens'))).toBe(true)
     expect(errors.some((item) => item.path.endsWith('capabilities'))).toBe(true)
   })
+  it('受管请求头包含 x-goog-api-key（P2-3）', () => {
+    const config = sample()
+    config.providers[0]!.headers = { 'X-Goog-Api-Key': 'AIza-secret' }
+    const errors = validateConfig(config).filter((item) => item.level === 'error')
+    expect(errors).toContainEqual(expect.objectContaining({ path: 'providers.0.headers' }))
+  })
 })
 
 describe('validateConfig：思考等级', () => {
@@ -189,11 +195,15 @@ describe('validateConfig：思考等级', () => {
 })
 
 describe('isPrivateHost / checkBaseUrl', () => {
-  it('拦截 IPv6 家族（映射回环/元数据、ULA、链路本地、未指定）与边角形态', () => {
+  it('拦截 IPv6 家族（映射回环/元数据、ULA、链路本地、组播、未指定）与内网域名/CGNAT/多重尾点（P1-2）', () => {
     const blocked = [
       '[::ffff:7f00:1]', '[::ffff:a9fe:a9fe]', '[::ffff:a00:5]', '[::ffff:c0a8:101]',
-      '[fd00::1]', '[fe80::1]', '[::]', '[::1]', 'localhost', 'LOCALHOST', 'localhost.',
+      '[::ffff:100.100.100.200]', '[64:ff9b::169.254.169.254]', '[2002:a9fe:a9fe::1]',
+      '[fd00::1]', '[fe80::1]', '[ff00::1]', '[ff02::1]', '[::]', '[::1]',
+      'localhost', 'LOCALHOST', 'localhost.', 'localhost..', 'api.localhost', 'api.localhost..',
+      'printer.local', 'db.internal', 'db.internal..', 'host.localdomain',
       '127.0.0.1', '10.0.0.5', '192.168.1.1', '169.254.169.254', '172.16.0.1', '172.31.255.255',
+      '100.64.0.1', '100.100.100.200', '100.127.255.254', '224.0.0.1', '240.0.0.1', '255.255.255.255',
       '0.0.0.0', '0.0.0.1', '[0:0:0:0:0:0:0:1]', '[::ffff:127.0.0.1]', '[fe80::1%25eth0]', '[fd12:3456::]',
     ]
     for (const host of blocked) expect(isPrivateHost(host), host).toBe(true)
@@ -275,11 +285,21 @@ describe('allow_http：上游只能用 IP 时的口子', () => {
     expect(issues.some((i) => i.level === 'error')).toBe(true)
   })
 
-  it('即使打开 allow_http，云元数据地址永远拒绝（SSRF 底线）', () => {
+  it('即使打开 allow_http，云元数据地址永远拒绝（含阿里云/GCP/NAT64/IPv6内嵌，P1-2）', () => {
     for (const url of [
       'http://169.254.169.254/latest/meta-data/',
       'http://169.254.169.254/v1',
+      'http://100.100.100.200/latest/meta-data/',
       'http://[::ffff:169.254.169.254]/v1',
+      'http://[::ffff:100.100.100.200]/v1',
+      'http://[64:ff9b::169.254.169.254]/v1',
+      'http://[64:ff9b::100.100.100.200]/v1',
+      'http://[::ffff:0:169.254.169.254]/v1',
+      'http://[::169.254.169.254]/v1',
+      'http://[2002:a9fe:a9fe::1]/v1',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://metadata.goog/computeMetadata/v1/',
+      'http://metadata.goog../computeMetadata/v1/',
       'http://[fd00:ec2::254]/v1',
       'https://169.254.169.254/v1',
     ]) {
@@ -296,10 +316,18 @@ describe('allow_http：上游只能用 IP 时的口子', () => {
   it('isMetadataHost 只认元数据/链路本地段，不误伤普通内网', () => {
     expect(isMetadataHost('169.254.169.254')).toBe(true)
     expect(isMetadataHost('169.254.1.1')).toBe(true)
+    expect(isMetadataHost('100.100.100.200')).toBe(true)
+    expect(isMetadataHost('[::ffff:100.100.100.200]')).toBe(true)
+    expect(isMetadataHost('[64:ff9b::169.254.169.254]')).toBe(true)
+    expect(isMetadataHost('metadata.google.internal')).toBe(true)
+    expect(isMetadataHost('metadata.goog')).toBe(true)
+    expect(isMetadataHost('metadata.goog..')).toBe(true)
+    expect(isMetadataHost('100.100.100.201')).toBe(false)
     expect(isMetadataHost('192.168.1.1')).toBe(false)
     expect(isMetadataHost('10.0.0.5')).toBe(false)
     expect(isMetadataHost('[fd00:ec2::254]')).toBe(true)
     expect(isMetadataHost('[fd00::1]')).toBe(false)
+    expect(isMetadataHost('[64:ff9b::8.8.8.8]')).toBe(false)
   })
 })
 
@@ -415,5 +443,234 @@ describe('reasoning_signatures 的形状校验', () => {
         },
       ],
     })).toThrow(/part_index/)
+  })
+})
+
+describe('多模态配置与 Workers AI 绑定（向后兼容 / 归一化 / 校验 / 解析）', () => {
+  it('老 KV 配置（无 kind / 无 workers_ai_models / 无 default_*_model）零迁移兼容', () => {
+    const legacyRaw = {
+      schema_version: 1,
+      version: 3,
+      providers: [
+        { id: 'openai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.openai.com/v1', api_key: 'sk-old', enabled: true },
+      ],
+      models: [{ alias: 'chat', provider: 'openai', model: 'gpt-4o', enabled: true }],
+      default_model: 'chat',
+      request_timeout_ms: 15000,
+      max_retries: 1,
+      updated_at: '2026-01-01T00:00:00.000Z',
+    }
+    const normalized = normalizeConfig(legacyRaw)
+    expect(normalized.models[0]?.kind).toBeUndefined()
+    expect(modelKindOf(normalized.models[0])).toBe('chat')
+    expect(normalized.workers_ai_models).toBeUndefined()
+    expect(normalized.default_image_model).toBeUndefined()
+    expect(normalized.default_stt_model).toBeUndefined()
+    expect(validateConfig(normalized).filter((i) => i.level === 'error')).toEqual([])
+    expect(listModels(normalized)).toEqual([
+      { alias: 'chat', provider: 'openai', model: 'gpt-4o', kind: 'chat', capabilities: ['text', 'tools', 'json'] },
+    ])
+  })
+
+  it('normalizeConfig 与 toPublicConfig 往返保留 kind、各类默认别名与 workers_ai_models', () => {
+    const raw = {
+      version: 2,
+      providers: [
+        { id: 'p', name: 'P', protocol: 'openai', base_url: 'https://api.test/v1', api_key: 'sk-123', enabled: true },
+      ],
+      models: [
+        { alias: 'chat', provider: 'p', model: 'gpt-4o', kind: 'chat', enabled: true },
+        { alias: 'draw', provider: 'p', model: 'dall-e-3', kind: 'image', enabled: true },
+        { alias: 'edit', provider: 'p', model: 'gpt-image-1', kind: 'image-edit', enabled: true },
+        { alias: 'stt', provider: 'p', model: 'whisper-1', kind: 'stt', enabled: true },
+        { alias: 'tts', provider: 'p', model: 'tts-1', kind: 'tts', enabled: true },
+        { alias: 'bad-kind', provider: 'p', model: 'm', kind: 'video', enabled: true },
+      ],
+      default_model: 'chat',
+      default_image_model: ' draw ',
+      default_image_edit_model: 'edit',
+      default_stt_model: 'stt',
+      default_tts_model: 'tts',
+      workers_ai_models: [
+        { alias: ' cf-chat ', target: ' @cf/meta/llama ', kind: 'chat', label: 'Llama', capabilities: ['image', 'tools'], enabled: true },
+        { alias: 'cf-img', target: '@cf/flux', kind: 'image', capabilities: ['image'], enabled: true },
+      ],
+    }
+
+    const stored = normalizeConfig(raw)
+    // chat 默认省略 kind，非 chat 与非法字符串保留给校验层
+    expect(stored.models[0]?.kind).toBeUndefined()
+    expect(stored.models[1]?.kind).toBe('image')
+    expect(stored.models[5]?.kind).toBe('video')
+    expect(stored.default_image_model).toBe('draw')
+    expect(stored.default_image_edit_model).toBe('edit')
+    expect(stored.default_stt_model).toBe('stt')
+    expect(stored.default_tts_model).toBe('tts')
+    expect(stored.workers_ai_models).toEqual([
+      { alias: 'cf-chat', target: '@cf/meta/llama', kind: 'chat', label: 'Llama', capabilities: ['text', 'image', 'tools'], enabled: true },
+      { alias: 'cf-img', target: '@cf/flux', kind: 'image', capabilities: ['image'], enabled: true },
+    ])
+
+    const pub = toPublicConfig(stored)
+    expect('api_key' in pub.providers[0]!).toBe(false)
+    expect(pub.providers[0]?.api_key_set).toBe(true)
+    expect(pub.default_image_model).toBe('draw')
+    expect(pub.default_image_edit_model).toBe('edit')
+    expect(pub.default_stt_model).toBe('stt')
+    expect(pub.default_tts_model).toBe('tts')
+    expect(pub.workers_ai_models).toEqual(stored.workers_ai_models)
+  })
+
+  it('validateConfig：跨 models 与 workers_ai_models 校验全局别名唯一、非法 kind 与错配默认别名', () => {
+    const cfg = sample()
+    cfg.models.push(
+      { alias: 'draw', provider: 'deepseek', model: 'dall-e-3', kind: 'image', enabled: true },
+      { alias: 'bad-ext', provider: 'deepseek', model: 'm', kind: 'video' as never, enabled: true },
+    )
+    cfg.workers_ai_models = [
+      { alias: 'chat', target: '@cf/meta/llama', kind: 'chat', enabled: true }, // 与外部 models[0] 撞名
+      { alias: 'cf-bad', target: '@cf/x', kind: 'embedding' as never, enabled: true },
+    ]
+    cfg.default_model = 'draw' // image 不能当默认 chat
+    cfg.default_image_model = 'chat' // chat 不能当默认 image
+    cfg.default_stt_model = 'missing-stt'
+
+    const errors = validateConfig(cfg).filter((i) => i.level === 'error')
+    expect(errors).toContainEqual(expect.objectContaining({ path: 'workers_ai_models.0.alias' }))
+    expect(errors).toContainEqual(expect.objectContaining({ path: 'models.2.kind' }))
+    expect(errors).toContainEqual(expect.objectContaining({ path: 'workers_ai_models.1.kind' }))
+    expect(errors).toContainEqual(expect.objectContaining({ path: 'default_model' }))
+    expect(errors).toContainEqual(expect.objectContaining({ path: 'default_image_model' }))
+    expect(errors).toContainEqual(expect.objectContaining({ path: 'default_stt_model' }))
+  })
+
+  it('validateConfig：Anthropic 四类多模态报 warn；Gemini 仅对 stt/tts 报 warn', () => {
+    const cfg = createDefaultConfig()
+    cfg.providers = [
+      { id: 'ant', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://api.anthropic.com/v1', api_key: 'sk-a', enabled: true },
+      { id: 'gem', name: 'Gemini', protocol: 'gemini', base_url: 'https://generativelanguage.googleapis.com/v1beta', api_key: 'sk-g', enabled: true },
+    ]
+    cfg.models = [
+      { alias: 'ant-chat', provider: 'ant', model: 'claude', enabled: true },
+      { alias: 'ant-img', provider: 'ant', model: 'claude', kind: 'image', enabled: true },
+      { alias: 'ant-tts', provider: 'ant', model: 'claude', kind: 'tts', enabled: true },
+      { alias: 'gem-img', provider: 'gem', model: 'gemini-2.5-flash-image', kind: 'image', enabled: true },
+      { alias: 'gem-edit', provider: 'gem', model: 'gemini-2.5-flash-image', kind: 'image-edit', enabled: true },
+      { alias: 'gem-stt', provider: 'gem', model: 'gemini-2.5-flash', kind: 'stt', enabled: true },
+      { alias: 'gem-tts', provider: 'gem', model: 'gemini-2.5-flash', kind: 'tts', enabled: true },
+    ]
+    cfg.default_model = 'ant-chat'
+
+    const issues = validateConfig(cfg)
+    expect(issues.filter((i) => i.level === 'error')).toEqual([])
+    const kindWarns = issues.filter((i) => i.level === 'warn' && i.path.endsWith('.kind')).map((i) => i.path)
+    expect(kindWarns).toEqual(['models.1.kind', 'models.2.kind', 'models.5.kind', 'models.6.kind'])
+  })
+
+  it('validateConfig：仅配置 Workers AI 绑定且无外部供应商时不误报「还没有供应商」或「没有可用的模型别名」', () => {
+    const cfg = createDefaultConfig()
+    cfg.providers = []
+    cfg.models = []
+    cfg.workers_ai_models = [
+      { alias: 'cf-chat', target: '@cf/meta/llama-3.3-70b', kind: 'chat', enabled: true },
+      { alias: 'cf-draw', target: '@cf/black-forest-labs/flux-1-schnell', kind: 'image', enabled: true },
+    ]
+    cfg.default_model = 'cf-chat'
+    cfg.default_image_model = 'cf-draw'
+
+    const issues = validateConfig(cfg)
+    expect(issues).toEqual([])
+  })
+
+  it('resolveAnyTarget 与 listModels 按 kind / all / includeWorkersAI 精确过滤', () => {
+    const cfg = sample()
+    cfg.models.push(
+      { alias: 'draw', provider: 'deepseek', model: 'dall-e-3', kind: 'image', enabled: true },
+      { alias: 'disabled-tts', provider: 'deepseek', model: 'tts-1', kind: 'tts', enabled: false },
+    )
+    cfg.default_image_model = 'draw'
+    cfg.workers_ai_models = [
+      { alias: 'wai-chat', target: '@cf/meta/llama', kind: 'chat', enabled: true },
+      { alias: 'wai-tts', target: '@cf/myshell-ai/melotts', kind: 'tts', enabled: true },
+      { alias: 'wai-off', target: '@cf/off', kind: 'chat', enabled: false },
+    ]
+    cfg.default_tts_model = 'wai-tts'
+
+    expect(listModels(cfg).map((m) => m.alias)).toEqual(['chat'])
+    expect(listModels(cfg, { includeWorkersAI: true }).map((m) => m.alias)).toEqual(['chat', 'wai-chat'])
+    expect(listModels(cfg, { kind: 'tts', includeWorkersAI: true }).map((m) => m.alias)).toEqual(['wai-tts'])
+    expect(listModels(cfg, { all: true, includeWorkersAI: true }).map((m) => m.alias)).toEqual(['chat', 'draw', 'wai-chat', 'wai-tts'])
+
+    expect(resolveAnyTarget(cfg, undefined, { kind: 'image' })).toMatchObject({ source: 'provider', info: { alias: 'draw', kind: 'image' } })
+    expect(resolveAnyTarget(cfg, undefined, { kind: 'tts' })).toMatchObject({ source: 'workers-ai', info: { alias: 'wai-tts', kind: 'tts', source: 'workers-ai' } })
+    expect(() => resolveAnyTarget(cfg, 'draw', { kind: 'chat' })).toThrow(/文生图/)
+    expect(() => resolveAnyTarget(cfg, 'wai-off', { kind: 'chat' })).toThrow(/已停用/)
+    // 旧导出 resolveTarget 遇到 Workers AI 别名给出明确 config 错误
+    expect(() => resolveTarget(cfg, 'wai-chat')).toThrow(/Workers AI/)
+  })
+
+  it('SSRF/元数据校验对齐：192.0.0.192、裸 metadata/localdomain、64:ff9b:1::/48 与无方括号 IPv6（P2-7）', () => {
+    // Oracle IMDS 与裸 metadata：即使开启 allowHttp 也必须拒绝
+    for (const host of [
+      '192.0.0.192',
+      '[::ffff:192.0.0.192]',
+      '::ffff:192.0.0.192',
+      '[64:ff9b::192.0.0.192]',
+      '64:ff9b::192.0.0.192',
+      'metadata',
+      'METADATA.',
+      'fd00:ec2::254',
+      'fe80::1',
+      '::ffff:169.254.169.254',
+      '64:ff9b:1:a9fe:a9fe::',
+    ]) {
+      expect(isMetadataHost(host), `isMetadataHost(${host})`).toBe(true)
+    }
+    expect(isMetadataHost('2606:4700::6810:85e5')).toBe(false)
+
+    for (const url of [
+      'http://192.0.0.192/opc/v2/instance/',
+      'http://metadata/computeMetadata/v1/',
+      'http://[::ffff:192.0.0.192]/v1',
+    ]) {
+      const issues: { level: string; message: string }[] = []
+      checkBaseUrl(url, 'providers.0.base_url', issues as never, { allowHttp: true })
+      expect(issues.some((i) => i.level === 'error' && i.message.includes('元数据')), url).toBe(true)
+    }
+
+    // 裸 localdomain、64:ff9b:1::/48（与 media.ts 对齐）及无方括号私网 IPv6
+    for (const host of [
+      'localdomain',
+      'localdomain.',
+      'metadata',
+      '192.0.0.192',
+      '[64:ff9b:1::8.8.8.8]',
+      '64:ff9b:1::8.8.8.8',
+      '::1',
+      'fe80::1',
+      'fec0::1',
+      '[fec0::1]',
+      'fedf::1',
+      '[feff:ffff::1]',
+      'fd00::1',
+      '::ffff:127.0.0.1',
+    ]) {
+      expect(isPrivateHost(host), `isPrivateHost(${host})`).toBe(true)
+    }
+    expect(isPrivateHost('2606:4700::6810:85e5')).toBe(false)
+    expect(isPrivateHost('2001:4860:4860::8888')).toBe(false)
+    expect(isPrivateHost('[64:ff9b::8.8.8.8]')).toBe(false)
+  })
+
+  it('保留供应商 ID workers-ai，禁止外部供应商冲突占用（P2-10）', () => {
+    const cfg = sample()
+    cfg.providers = [
+      { id: 'workers-ai', name: 'Fake', protocol: 'openai', base_url: 'https://api.example.com/v1', api_key: 'sk-1', enabled: true },
+    ]
+    cfg.models = [{ alias: 'chat', provider: 'workers-ai', model: 'm', enabled: true }]
+    const issues = validateConfig(cfg)
+    expect(issues).toContainEqual(
+      expect.objectContaining({ level: 'error', path: 'providers.0.id', message: expect.stringContaining('workers-ai') }),
+    )
   })
 })

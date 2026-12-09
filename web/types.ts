@@ -1,10 +1,18 @@
-import type { Capability } from '../src/contract.js'
-import type { ModelConfig, PublicConfig, PublicConfigInput, PublicProvider, PublicProviderInput, ReasoningEffort } from '../src/config/types.js'
-import { CAPABILITY_VALUES, REASONING_EFFORTS, isProtocolId } from '../src/config/types.js'
+import type { Capability, ModelKind } from '../src/contract.js'
+import type {
+  ModelConfig,
+  PublicConfig,
+  PublicConfigInput,
+  PublicProvider,
+  PublicProviderInput,
+  ReasoningEffort,
+  WorkersAIBinding,
+} from '../src/config/types.js'
+import { CAPABILITY_VALUES, REASONING_EFFORTS, isModelKind, isProtocolId } from '../src/config/types.js'
 import { canReuseSecret } from '../src/config/secrets.js'
 import { DEFAULT_TIMEOUT_MS } from '../src/config/defaults.js'
 
-export type Tab = 'overview' | 'service' | 'settings' | 'usage'
+export type Tab = 'overview' | 'service' | 'workers-ai' | 'settings' | 'usage'
 
 export interface ProviderDraft extends Omit<PublicProvider, 'api_key_set'> {
   api_key?: string
@@ -25,6 +33,11 @@ export interface ExportConfig {
   providers: ExportProvider[]
   models: ModelConfig[]
   default_model: string
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
+  workers_ai_models?: WorkersAIBinding[]
   request_timeout_ms: number
   max_retries: number
   updated_at: string
@@ -70,6 +83,11 @@ export interface AppConfigDraft {
   providers: ProviderDraft[]
   models: ModelConfig[]
   default_model: string
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
+  workers_ai_models?: WorkersAIBinding[]
   request_timeout_ms: number
   max_retries: number
 }
@@ -79,7 +97,18 @@ export function clone<T>(value: T): T {
 }
 
 export function uniqueAlias(models: ModelConfig[], base: string): string {
-  const used = new Set(models.map((item) => item.alias))
+  return uniqueAliasAcross(models, undefined, base)
+}
+
+export function uniqueAliasAcross(
+  models: ModelConfig[],
+  workersAiModels: WorkersAIBinding[] | undefined,
+  base: string,
+): string {
+  const used = new Set<string>([
+    ...models.map((item) => item.alias),
+    ...(workersAiModels ?? []).map((item) => item.alias),
+  ])
   if (!used.has(base)) return base
   for (let i = 2; ; i += 1) {
     const next = `${base}-${i}`
@@ -87,11 +116,44 @@ export function uniqueAlias(models: ModelConfig[], base: string): string {
   }
 }
 
+function sanitizeModel(model: ModelConfig): ModelConfig {
+  const next = clone(model)
+  if (!next.kind || next.kind === 'chat') delete next.kind
+  return next
+}
+
+function optionalMultimodalFields(config: {
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
+  workers_ai_models?: WorkersAIBinding[]
+}): {
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
+  workers_ai_models?: WorkersAIBinding[]
+} {
+  const defaultImage = config.default_image_model?.trim()
+  const defaultImageEdit = config.default_image_edit_model?.trim()
+  const defaultStt = config.default_stt_model?.trim()
+  const defaultTts = config.default_tts_model?.trim()
+  return {
+    ...(defaultImage ? { default_image_model: defaultImage } : {}),
+    ...(defaultImageEdit ? { default_image_edit_model: defaultImageEdit } : {}),
+    ...(defaultStt ? { default_stt_model: defaultStt } : {}),
+    ...(defaultTts ? { default_tts_model: defaultTts } : {}),
+    ...(config.workers_ai_models?.length ? { workers_ai_models: clone(config.workers_ai_models) } : {}),
+  }
+}
+
 export function fromPublicConfig(config: PublicConfig): AppConfigDraft {
   return {
     providers: config.providers.map((provider) => ({ ...provider, api_key_set: provider.api_key_set, clear_key: false })),
-    models: clone(config.models),
+    models: config.models.map(sanitizeModel),
     default_model: config.default_model,
+    ...optionalMultimodalFields(config),
     request_timeout_ms: config.request_timeout_ms,
     max_retries: config.max_retries,
   }
@@ -107,8 +169,9 @@ export function toInput(config: AppConfigDraft): PublicConfigInput {
       else if (api_key?.trim()) out.api_key = api_key.trim()
       return out
     }),
-    models: clone(config.models),
+    models: config.models.map(sanitizeModel),
     default_model: config.default_model,
+    ...optionalMultimodalFields(config),
     request_timeout_ms: config.request_timeout_ms,
     max_retries: config.max_retries,
   }
@@ -126,8 +189,9 @@ export function toExport(config: AppConfigDraft, version: number, updatedAt: str
       void clear_key
       return { ...rest, ...exportableHeaders(headers) }
     }),
-    models: clone(config.models),
+    models: config.models.map(sanitizeModel),
     default_model: config.default_model,
+    ...optionalMultimodalFields(config),
     request_timeout_ms: config.request_timeout_ms,
     max_retries: config.max_retries,
     updated_at: updatedAt,
@@ -185,7 +249,7 @@ function headersOf(value: unknown): Record<string, string> | undefined {
   return Object.keys(out).length ? out : undefined
 }
 
-function capabilitiesOf(value: unknown): Capability[] | undefined {
+function capabilitiesOf(value: unknown, requireText = true): Capability[] | undefined {
   if (!Array.isArray(value)) return undefined
   const allowed = new Set<string>(CAPABILITY_VALUES)
   const out: Capability[] = []
@@ -194,8 +258,13 @@ function capabilitiesOf(value: unknown): Capability[] | undefined {
     if (!out.includes(item as Capability)) out.push(item as Capability)
   }
   if (!out.length) return undefined
-  if (!out.includes('text')) out.unshift('text')
+  if (requireText && !out.includes('text')) out.unshift('text')
   return out
+}
+
+function modelKindOrUndefined(value: unknown): ModelKind | undefined {
+  if (!isModelKind(value) || value === 'chat') return undefined
+  return value
 }
 
 /** 思考等级：只接受四个合法值；其它（老文件里的脏值）丢弃，不静默变成一个不存在的等级 */
@@ -241,16 +310,18 @@ export function normalizeDraft(value: unknown): AppConfigDraft {
 
   const models: ModelConfig[] = modelsRaw.map((item) => {
     const m = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+    const kind = modelKindOrUndefined(m['kind'])
     const maxTokens = numberOrUndefined(m['max_tokens'])
     const temperature = numberOrUndefined(m['temperature'])
     const contextWindow = numberOrUndefined(m['context_window'])
     const maxOutput = numberOrUndefined(m['max_output_tokens'])
-    const caps = capabilitiesOf(m['capabilities'])
+    const caps = capabilitiesOf(m['capabilities'], kind === undefined)
     const effort = effortOf(m['reasoning_effort'])
     return {
       alias: text(m['alias']),
       provider: text(m['provider']),
       model: text(m['model']),
+      ...(kind ? { kind } : {}),
       ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
       ...(temperature !== undefined ? { temperature } : {}),
       ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
@@ -263,10 +334,37 @@ export function normalizeDraft(value: unknown): AppConfigDraft {
     }
   })
 
+  const workersAiRaw = Array.isArray(raw['workers_ai_models']) ? raw['workers_ai_models'] : []
+  const workersAiModels: WorkersAIBinding[] = workersAiRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+    .map((item) => {
+      const kind: ModelKind = isModelKind(item['kind']) ? item['kind'] : 'chat'
+      const label = text(item['label']).trim()
+      const caps = capabilitiesOf(item['capabilities'], kind === 'chat')
+      return {
+        alias: text(item['alias']).trim(),
+        target: text(item['target']).trim(),
+        kind,
+        ...(label ? { label } : {}),
+        ...(caps ? { capabilities: caps } : {}),
+        enabled: typeof item['enabled'] === 'boolean' ? item['enabled'] : true,
+      }
+    })
+
+  const defaultImage = text(raw['default_image_model']).trim()
+  const defaultImageEdit = text(raw['default_image_edit_model']).trim()
+  const defaultStt = text(raw['default_stt_model']).trim()
+  const defaultTts = text(raw['default_tts_model']).trim()
+
   return {
     providers,
     models,
     default_model: text(raw['default_model']),
+    ...(defaultImage ? { default_image_model: defaultImage } : {}),
+    ...(defaultImageEdit ? { default_image_edit_model: defaultImageEdit } : {}),
+    ...(defaultStt ? { default_stt_model: defaultStt } : {}),
+    ...(defaultTts ? { default_tts_model: defaultTts } : {}),
+    ...(workersAiModels.length ? { workers_ai_models: workersAiModels } : {}),
     request_timeout_ms: numberOrUndefined(raw['request_timeout_ms']) ?? DEFAULT_TIMEOUT_MS,
     max_retries: numberOrUndefined(raw['max_retries']) ?? 1,
   }

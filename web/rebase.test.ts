@@ -142,4 +142,21 @@ describe('rebaseSettingsDraft', () => {
   it('没有基线时原样返回', () => {
     expect(rebaseSettingsDraft(draft, null, { default_model: 'x', request_timeout_ms: 1, max_retries: 0 })).toEqual(draft)
   })
+
+  it('多模态默认模型按字段 rebase，且未提供时不附加 undefined 键', () => {
+    const prev = { ...draft, default_image_model: 'img1', default_tts_model: 'tts1' }
+    const edited = { ...prev, default_tts_model: 'tts-mine' }
+    const next = { ...draft, default_image_model: 'img2', default_stt_model: 'stt-new', default_tts_model: 'tts-other' }
+    const rebased = rebaseSettingsDraft(edited, prev, next)
+
+    expect(rebased).toEqual({
+      default_model: 'chat',
+      default_image_model: 'img2',
+      default_stt_model: 'stt-new',
+      default_tts_model: 'tts-mine',
+      request_timeout_ms: 25000,
+      max_retries: 1,
+    })
+    expect('default_image_edit_model' in rebased).toBe(false)
+  })
 })

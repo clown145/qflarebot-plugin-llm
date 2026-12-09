@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { endpointUrl, mergeUsage, modelsUrl } from './shared.js'
+import { MANAGED_HEADERS, endpointUrl, mergeCustomHeaders, mergeUsage, modelsUrl } from './shared.js'
 
 describe('endpointUrl', () => {
   it('基础地址补上端点', () => {
@@ -84,5 +84,53 @@ describe('mergeUsage', () => {
       cached_tokens: 800,
       cache_creation_input_tokens: 100,
     })
+  })
+})
+
+describe('MANAGED_HEADERS 与 mergeCustomHeaders（P1-10）', () => {
+  it('统一受管头集合包含 x-goog-api-key 及所有鉴权/协议头', () => {
+    for (const key of [
+      'authorization',
+      'proxy-authorization',
+      'x-api-key',
+      'api-key',
+      'x-goog-api-key',
+      'host',
+      'content-length',
+      'content-type',
+    ]) {
+      expect(MANAGED_HEADERS.has(key), key).toBe(true)
+    }
+  })
+
+  it('大小写不敏感过滤受管头，并删除 baseHeaders 中大小写不同的同名旧键避免重复拼接', () => {
+    const merged = mergeCustomHeaders(
+      {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'anthropic-version': '2023-06-01',
+      },
+      {
+        Authorization: 'Bearer evil',
+        'X-Goog-Api-Key': 'evil-goog',
+        'X-Api-Key': 'evil-ant',
+        'Content-Type': 'text/plain',
+        'Anthropic-Version': '2024-01-01',
+        Accept: 'application/vnd.custom+json',
+        'X-Trace': 'first',
+        'x-trace': 'second',
+      },
+    )
+    const headers = new Headers(merged)
+    expect(headers.get('authorization')).toBeNull()
+    expect(headers.get('x-goog-api-key')).toBeNull()
+    expect(headers.get('x-api-key')).toBeNull()
+    expect(headers.get('content-type')).toBe('application/json')
+    expect(headers.get('anthropic-version')).toBe('2024-01-01')
+    expect(headers.get('accept')).toBe('application/vnd.custom+json')
+    expect(headers.get('x-trace')).toBe('second')
+    expect('anthropic-version' in merged).toBe(false)
+    expect('accept' in merged).toBe(false)
+    expect('X-Trace' in merged).toBe(false)
   })
 })

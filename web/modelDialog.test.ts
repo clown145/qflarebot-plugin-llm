@@ -245,3 +245,101 @@ describe('模型弹窗的草稿恢复', () => {
     expect(hasPendingEdits()).toBe(false)
   })
 })
+
+describe('模型弹窗的多模态类型支持', () => {
+  it('渲染模型类型选择器，切换到文生图/语音合成时隐藏对话专属区并显示协议提示', () => {
+    openModelDialog({})
+    const kind = controlByLabel<HTMLSelectElement>('模型类型')!
+    expect(kind).toBeDefined()
+    expect(kind.value).toBe('chat')
+    expect([...kind.options].map((option) => option.value)).toEqual(['chat', 'image', 'image-edit', 'stt', 'tts'])
+
+    const contextField = controlByLabel<HTMLInputElement>('上下文窗口')!.closest('.grid') as HTMLElement
+    const details = document.querySelector<HTMLElement>('details.advanced')!
+    const kindHint = document.querySelector<HTMLElement>('.kind-hint')!
+    expect(contextField.style.display).toBe('')
+    expect(details.style.display).toBe('')
+    expect(kindHint.style.display).toBe('none')
+
+    kind.value = 'image'
+    kind.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(contextField.style.display).toBe('none')
+    expect(details.style.display).toBe('none')
+    expect(kindHint.style.display).toBe('')
+    expect(kindHint.textContent).toContain('OpenAI 兼容支持全部类型')
+
+    kind.value = 'tts'
+    kind.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(contextField.style.display).toBe('none')
+    expect(kindHint.style.display).toBe('')
+  })
+
+  it('保存非对话模型时写入 kind、省略对话字段并自动回填对应默认别名，同时校验与 Workers AI 别名不冲突', async () => {
+    const mutate = vi.mocked(updateConfig)
+    mutate.mockClear()
+    mockState.config.workers_ai_models = [
+      { alias: 'taken-wai', target: 'flux', kind: 'image', enabled: true },
+    ]
+
+    openModelDialog({})
+    const kind = controlByLabel<HTMLSelectElement>('模型类型')!
+    kind.value = 'image'
+    kind.dispatchEvent(new Event('change', { bubbles: true }))
+    edit('上游模型', 'gpt-image-1')
+    edit('别名', 'taken-wai')
+    button('保存并应用').click()
+    await flush()
+    expect(mutate).not.toHaveBeenCalled()
+    expect(controlByLabel<HTMLInputElement>('别名')!.getAttribute('aria-invalid')).toBe('true')
+
+    edit('别名', 'draw-1')
+    button('保存并应用').click()
+    await flush()
+
+    expect(mutate).toHaveBeenCalledTimes(1)
+    const target = structuredClone(mockState.config)
+    mutate.mock.calls[0]![0](target)
+    const created = target.models.find((item) => item.alias === 'draw-1')
+    expect(created).toEqual({
+      alias: 'draw-1',
+      provider: 'p1',
+      model: 'gpt-image-1',
+      kind: 'image',
+      enabled: true,
+    })
+    expect(target.default_image_model).toBe('draw-1')
+  })
+
+  it('编辑已有非对话模型时：改名同步更新对应默认别名，改类型清空原默认别名', async () => {
+    const mutate = vi.mocked(updateConfig)
+    mutate.mockClear()
+    mockState.config.models = [
+      { alias: 'draw', provider: 'p1', model: 'gpt-image-1', kind: 'image', enabled: true },
+    ]
+    mockState.config.default_image_model = 'draw'
+
+    openModelDialog({ model: mockState.config.models[0]! })
+    expect(controlByLabel<HTMLSelectElement>('模型类型')!.value).toBe('image')
+    edit('别名', 'draw-v2')
+    button('保存并应用').click()
+    await flush()
+
+    const renamed = structuredClone(mockState.config)
+    mutate.mock.calls[0]![0](renamed)
+    expect(renamed.default_image_model).toBe('draw-v2')
+
+    // 再测修改类型：image -> image-edit 应清空原 default_image_model
+    mutate.mockClear()
+    openModelDialog({ model: mockState.config.models[0]! })
+    const kind = controlByLabel<HTMLSelectElement>('模型类型')!
+    kind.value = 'image-edit'
+    kind.dispatchEvent(new Event('change', { bubbles: true }))
+    button('保存并应用').click()
+    await flush()
+
+    const changedKind = structuredClone(mockState.config)
+    mutate.mock.calls[0]![0](changedKind)
+    expect(changedKind.models[0]?.kind).toBe('image-edit')
+    expect(changedKind.default_image_model).toBeUndefined()
+  })
+})

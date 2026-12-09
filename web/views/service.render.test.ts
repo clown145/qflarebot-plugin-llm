@@ -297,4 +297,26 @@ describe('供应商连接表单', () => {
       expect(input.getAttribute('aria-label') || input.labels?.[0]?.textContent, input.outerHTML).toBeTruthy()
     }
   })
+
+  it('非对话模型展示类型徽标，按类型标记默认并在删除时清理对应默认别名', async () => {
+    mockState.config['models'] = [
+      { alias: 'chat', provider: 'p1', model: 'm', enabled: true },
+      { alias: 'draw', provider: 'p1', model: 'gpt-image-1', kind: 'image', enabled: true },
+    ]
+    mockState.config['default_image_model'] = 'draw'
+    const root = h('div')
+    document.body.append(root)
+    renderService(root, vi.fn())
+
+    const drawRow = [...root.querySelectorAll('.model-row')].find((row) => row.textContent?.includes('draw'))!
+    expect(drawRow.textContent).toContain('文生图')
+    expect(drawRow.textContent).toContain('默认文生图')
+
+    const removeBtn = [...drawRow.querySelectorAll('button')].find((b) => b.textContent === '删除')!
+    removeBtn.click()
+    await flush()
+
+    expect(mockState.config['default_image_model']).toBeUndefined()
+    expect(mockState.config['default_model']).toBe('chat')
+  })
 })

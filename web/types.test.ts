@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeDraft, reconcileKeyState, toExport, type AppConfigDraft } from './types.js'
+import { fromPublicConfig, normalizeDraft, reconcileKeyState, toExport, toInput, uniqueAliasAcross, type AppConfigDraft } from './types.js'
 
 function draft(): AppConfigDraft {
   return {
@@ -325,5 +325,80 @@ describe('导入保留 allow_http 与 reasoning_effort（P1-8）', () => {
       max_retries: 1,
     })
     expect(parsed.models[0]?.reasoning_effort).toBeUndefined()
+  })
+})
+
+describe('多模态字段与 Workers AI 绑定往返', () => {
+  it('保留非 chat kind、省略 chat kind，并完整往返 default_*_model 与 workers_ai_models', () => {
+    const config: AppConfigDraft = {
+      providers: [
+        { id: 'p', name: 'P', protocol: 'openai', base_url: 'https://api.test/v1', enabled: true, api_key_set: true },
+      ],
+      models: [
+        { alias: 'chat', provider: 'p', model: 'gpt-4o', kind: 'chat', enabled: true },
+        { alias: 'draw', provider: 'p', model: 'gpt-image-1', kind: 'image', enabled: true },
+        { alias: 'tts', provider: 'p', model: 'tts-1', kind: 'tts', enabled: true },
+      ],
+      default_model: 'chat',
+      default_image_model: 'draw',
+      default_image_edit_model: 'wai-edit',
+      default_stt_model: 'wai-stt',
+      default_tts_model: 'tts',
+      workers_ai_models: [
+        { alias: 'wai-chat', target: 'llama', kind: 'chat', label: 'Llama', capabilities: ['text', 'image'], enabled: true },
+        { alias: 'wai-edit', target: 'inpaint', kind: 'image-edit', enabled: true },
+        { alias: 'wai-stt', target: 'whisper', kind: 'stt', enabled: false },
+      ],
+      request_timeout_ms: 15000,
+      max_retries: 1,
+    }
+
+    const input = toInput(config)
+    expect(input.models[0]).not.toHaveProperty('kind')
+    expect(input.models[1]?.kind).toBe('image')
+    expect(input.default_image_model).toBe('draw')
+    expect(input.workers_ai_models).toHaveLength(3)
+
+    const exported = toExport(config, 2, '2026-01-01T00:00:00.000Z')
+    expect(exported.models[0]).not.toHaveProperty('kind')
+    expect(exported.models[1]?.kind).toBe('image')
+    expect(exported.default_image_model).toBe('draw')
+    expect(exported.default_tts_model).toBe('tts')
+    expect(exported.workers_ai_models).toEqual(config.workers_ai_models)
+
+    const back = normalizeDraft(JSON.parse(JSON.stringify(exported)))
+    expect(back.models[0]).not.toHaveProperty('kind')
+    expect(back.models[1]?.kind).toBe('image')
+    expect(back.models[2]?.kind).toBe('tts')
+    expect(back.default_image_model).toBe('draw')
+    expect(back.default_image_edit_model).toBe('wai-edit')
+    expect(back.default_stt_model).toBe('wai-stt')
+    expect(back.default_tts_model).toBe('tts')
+    expect(back.workers_ai_models).toEqual(config.workers_ai_models)
+
+    const pub = fromPublicConfig({
+      schema_version: 1,
+      version: 2,
+      updated_at: '2026-01-01T00:00:00.000Z',
+      providers: [{ id: 'p', name: 'P', protocol: 'openai', base_url: 'https://api.test/v1', enabled: true, api_key_set: true }],
+      models: config.models,
+      default_model: 'chat',
+      default_image_model: 'draw',
+      workers_ai_models: config.workers_ai_models,
+      request_timeout_ms: 15000,
+      max_retries: 1,
+    })
+    expect(pub.models[0]).not.toHaveProperty('kind')
+    expect(pub.default_image_model).toBe('draw')
+    expect(pub.workers_ai_models).toHaveLength(3)
+  })
+
+  it('uniqueAliasAcross 同时避开外部模型与 Workers AI 别名', () => {
+    const alias = uniqueAliasAcross(
+      [{ alias: 'flux', provider: 'p', model: 'm', enabled: true }],
+      [{ alias: 'flux-2', target: 'flux', kind: 'image', enabled: true }],
+      'flux',
+    )
+    expect(alias).toBe('flux-3')
   })
 })

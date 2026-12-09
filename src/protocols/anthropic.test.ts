@@ -689,4 +689,29 @@ describe('anthropic 提示词缓存（cache_control 与 usage 统计）', () => 
       usage: { input_tokens: 1000, cached_tokens: 900, cache_creation_input_tokens: 20 },
     })
   })
+
+  it('屏蔽 X-Goog-Api-Key，并对 Anthropic-Version / Accept 大小写去重不拼接双值（P1-10）', () => {
+    const customTarget: Target = {
+      ...target,
+      provider: {
+        ...target.provider,
+        headers: {
+          'X-Goog-Api-Key': 'should-be-stripped',
+          'Anthropic-Version': '2024-06-01',
+          Accept: 'application/vnd.anthropic+json',
+        },
+      },
+    }
+    const chatHeaders = new Headers(
+      anthropic.buildChat(customTarget, { messages: [{ role: 'user', content: 'hi' }] }, false).init.headers,
+    )
+    expect(chatHeaders.get('x-goog-api-key')).toBeNull()
+    expect(chatHeaders.get('anthropic-version')).toBe('2024-06-01')
+    expect(chatHeaders.get('accept')).toBe('application/vnd.anthropic+json')
+
+    const listHeaders = new Headers(anthropic.buildListModels(customTarget.provider).init.headers)
+    expect(listHeaders.get('x-goog-api-key')).toBeNull()
+    expect(listHeaders.get('anthropic-version')).toBe('2024-06-01')
+    expect(listHeaders.get('accept')).toBe('application/vnd.anthropic+json')
+  })
 })

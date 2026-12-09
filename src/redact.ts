@@ -46,8 +46,8 @@ const CONTEXT_PATTERNS: ReadonlyArray<{ pattern: RegExp; mask: string }> = [
   // 常见第三方鉴权头（Azure `api-key`、HF token、自定义 auth）
   { pattern: /(\b(?:api-key|auth-token|access-token|x-auth-token|x-hf-token|x-custom-auth)["'\s:=]+)[A-Za-z0-9._~+/=-]{8,}/gi, mask: '$1***' },
   { pattern: /(\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret)["'\s:=]+)[A-Za-z0-9._~+/=-]{8,}/gi, mask: '$1***' },
-  // URL 查询串里的凭据：`?key=…`、`?api_key=…`、`&token=…`（自建/中转网关很常见）
-  { pattern: /([?&](?:key|api_key|apikey|token|access_token|auth)["'\s:=]*)[A-Za-z0-9._~+/=-]{8,}/gi, mask: '$1***' },
+  // URL 查询串里的凭据：`?key=…`、`?api_key=…`、`&token=…`、`&sig=…`、`&X-Amz-Signature=…`
+  { pattern: /([?&](?:key|api_key|apikey|token|access_token|auth|sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential)["'\s:=]*)[A-Za-z0-9._~+/=-]{8,}/gi, mask: '$1***' },
 ]
 
 /**

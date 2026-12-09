@@ -1,27 +1,29 @@
 # qflarebot-plugin-llm
 
-QFlareBot 的 LLM 接口插件：提供供应商与模型配置页，并通过 `llm` 服务向其他插件提供统一的对话接口。
+QFlareBot 的 LLM 接口插件：提供供应商与模型配置页，并通过 `llm` 服务向其他插件提供统一的对话、文生图、改图、语音识别（STT）与语音合成（TTS）接口，并可选桥接 `qflarebot-plugin-workers-ai`。
 
 聊天、会话管理和工具执行不在本插件范围内，由调用方实现。
 
 ## 功能
 
 - 管理多个 LLM 供应商，支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Gemini。
-- 模型别名映射到供应商与上游模型。
+- 统一模型别名与任务类型：`chat`（对话，默认）、`image`（文生图）、`image-edit`（改图）、`stt`（语音识别）、`tts`（语音合成），支持按任务类型分别设置默认别名。
 - 模型元数据：上下文窗口、输出上限和图片/音频/工具/推理等能力，可从 models.dev 自动填充，也可手动维护。
-- 提供 `chat`、`stream`、`listModels`、`resolve`、`ping` 接口。
+- 提供 `chat`、`stream`、`generateImage`、`editImage`、`transcribe`、`speak`、`listModels`、`resolve`、`ping` 接口。
+- 可选集成 `qflarebot-plugin-workers-ai`（`depends: { 'workers-ai': 'optional' }`）：未安装或停用时完全静默；已启用时可在独立「Workers AI」页签一键将 Cloudflare Workers AI 的对话、画图、改图、STT、TTS 模型接入 `llm` 统一别名。
 - 工具定义与工具调用结果透传，由调用方执行工具。
 - 多模态输入：文本、图片、音频（OpenAI Chat Completions / Gemini）、文件（OpenAI Responses / Anthropic / Gemini），实际能力取决于模型。
 - 推理内容透传：DeepSeek `reasoning_content` 与 Anthropic thinking block 通过 `reasoning` / `reasoning_delta` 返回。
 - 思考签名往返：Gemini 使用 `thought_signatures`；Anthropic 和 OpenAI Responses 使用 `reasoning_signatures`。多轮工具调用时请原样回传。
 - 思考等级：按模型配置推理深度（很浅/浅/中/深），自动换算为各协议的字段。
-- 独立的配置页面，支持供应商/模型增删改、启停、连通性测试、拉取上游模型、导入导出。
+- 独立的配置页面，支持供应商/模型增删改、启停、对话与多模态在线测试（图片预览、音频播放）、Workers AI 一键接入、拉取上游模型、导入导出。
 - API Key 仅保存在插件 KV 中，页面不回显；导出文件不包含 Key 和任何可能带密钥的请求头。
 
 ## 环境要求
 
 - QFlareBot（插件清单 API 版本 1）
 - 插件权限：`net`、`kv`
+- 可选依赖：`workers-ai`（安装 `qflarebot-plugin-workers-ai` 后自动可用，不装完全不影响使用）
 - 不需要 D1、R2 或 Durable Object
 
 ## 安装
@@ -54,16 +56,17 @@ QFlareBot 的 LLM 接口插件：提供供应商与模型配置页，并通过 `
 
 ### 命令
 
-配好供应商与模型后，可以在聊天里用 `/llm` 查看和切换**全局默认模型**：
+配好供应商与模型后，Bot 管理员（`permission: 'bot_admin'`）可以在聊天里用 `/llm` 查看和切换**全局默认模型**：
 
-| 命令 | 说明 |
-| --- | --- |
-| `/llm` | 列出所有可用别名（标出当前默认的那个）与序号 |
-| `/llm use <序号或别名>` | 切换默认模型，写入配置（全局生效，不是按会话） |
-| `/llm 模型` | 同上（中文别名） |
+| 命令 | 权限 | 说明 |
+| --- | --- | --- |
+| `/llm` | Bot 管理员 | 列出所有可用别名（标出当前默认的那个）与序号 |
+| `/llm use <序号或别名>` | Bot 管理员 | 切换默认模型，写入配置（全局生效，不是按会话） |
+| `/llm 模型` | Bot 管理员 | 同上（中文别名） |
 
 说明：
 
+- 该命令仅对 Bot 管理员开放（与 `workers-ai` 的 `/wai` 一致），避免群内普通成员读取配置信息或修改全局默认模型。
 - 序号来自列表顺序，配置一变就会错位；别名是稳定标识，脚本/习惯用法建议用别名。
 - 切换成功才写 KV（KV 有每日写入额度），已经是当前模型时直接返回提示、不写。
 - 「全局默认」意味着所有会话都会用它。需要按会话切换的调用方，请自己持会话表并用
@@ -91,7 +94,7 @@ QFlareBot 的 LLM 接口插件：提供供应商与模型配置页，并通过 `
 
 - 只接受 `https` 地址：API Key 走 `Authorization` / `x-api-key` 头，明文 HTTP 会在链路上暴露。
 - 拒绝回环与内网地址（`localhost`、`127.0.0.0/8`、`10.`、`172.16.`–`172.31.`、`192.168.`、`169.254.`，IPv6 的映射 / ULA / 链路本地形态也拦）。
-- 不要在「额外请求头」里写 `Authorization` / `x-api-key`：这两个头由适配器按 API Key 生成，重复设置会拼出坏值，保存时会被拦下。
+- 不要在「额外请求头」里写 `Authorization` / `x-api-key` / `x-goog-api-key`：这些头由适配器按 API Key 生成，重复设置会拼出坏值，保存时会被拦下。
 
 **例外：上游只能用 IP 时**
 
@@ -175,12 +178,20 @@ export default definePlugin({
 ```
 
 ```ts
+type ModelKind = 'chat' | 'image' | 'image-edit' | 'stt' | 'tts'
+
 interface LLMService {
   readonly contractVersion: 1
-  listModels(): Promise<ModelInfo[]>
-  resolve(alias?: string): Promise<ResolvedModel>
+  /** 默认只返回对话模型（'chat'），保证既有调用方（如 agent）不受画图/语音模型干扰；传 { kind } 或 { all: true } 按需查询 */
+  listModels(opts?: { kind?: ModelKind; all?: boolean }): Promise<ModelInfo[]>
+  /** 不发起请求，只解析别名；省略 alias 时取对应 kind 的默认别名 */
+  resolve(alias?: string, opts?: { kind?: ModelKind }): Promise<ResolvedModel>
   chat(req: ChatRequest): Promise<ChatResult>
   stream(req: ChatRequest): AsyncIterable<StreamEvent>
+  generateImage(req: ImageGenRequest): Promise<ImageGenResult>
+  editImage(req: ImageEditRequest): Promise<ImageGenResult>
+  transcribe(req: TranscribeRequest): Promise<TranscribeResult>
+  speak(req: SpeakRequest): Promise<SpeakResult>
   ping(opts?: { alias?: string; provider?: string }): Promise<PingResult>
 }
 
@@ -188,11 +199,15 @@ interface ModelInfo {
   alias: string
   provider: string
   model: string
+  kind?: ModelKind
+  source?: 'provider' | 'workers-ai'
   capabilities: ('text' | 'image' | 'audio' | 'tools' | 'json' | 'reasoning')[]
   context_window?: number
   max_output_tokens?: number
 }
 ```
+
+> **向后兼容约定**：`listModels()` 不传参数时只返回已启用的 `'chat'` 模型（含已接入的 Workers AI 对话模型），因此 `qflarebot-plugin-agent` 等既有对话调用方和 `/llm` 命令不会把文生图/语音别名混进聊天模型列表。查询多模态别名请传 `listModels({ kind: 'image' })` 或 `listModels({ all: true })`。
 
 接口形状一旦改动会换服务名（`llm2`），不会原地改形状——调用方按服务名对齐即可。
 
@@ -363,6 +378,51 @@ await llm.chat({
 
 片段数组里的 `text` 片段会拼成 `ChatResult.text`，其余片段只影响请求。
 
+### 多模态生成与语音（文生图 / 改图 / STT / TTS）
+
+所有二进制输入（`BinaryInput`）均支持 `Uint8Array` / `ArrayBuffer` / 纯 Base64 / `data:` URI / 公网 `https://` URL，以及 `{ base64, contentType?, filename? }` / `{ bytes, contentType?, filename? }` / `{ url }` 显式对象，**不依赖 R2**。远程 URL 强制公网 HTTPS + 严格 SSRF 检查（每一跳重定向都会复检，最多 3 跳），单个媒体输入/输出硬上限为 **6 MiB**。
+
+```ts
+const llm = ctx.service<LLMService>('llm')
+
+// 1. 文生图（省略 model 时使用 default_image_model）
+const img = await llm.generateImage({ prompt: '一只戴眼镜的橘猫，赛博朋克风格', size: '1024x1024' })
+// img.base64（纯 Base64，无 data: 前缀）、img.contentType、img.byteSize、img.images
+
+// 2. 改图（省略 model 时使用 default_image_edit_model）
+const edited = await llm.editImage({
+  prompt: '把背景换成雪山',
+  image: { base64: img.base64, contentType: img.contentType },
+})
+
+// 3. 语音识别 STT（省略 model 时使用 default_stt_model）
+const stt = await llm.transcribe({ audio: 'https://example.com/voice.mp3', language: 'zh' })
+// stt.text, stt.language, stt.segments
+
+// 4. 语音合成 TTS（省略 model 时使用 default_tts_model）
+const tts = await llm.speak({ text: '你好，世界', voice: 'alloy', format: 'mp3' })
+// tts.base64, tts.contentType, tts.byteSize
+```
+
+各外部协议与 Workers AI 支持矩阵：
+
+| 后端 / 协议 | `generateImage` | `editImage` | `transcribe` (STT) | `speak` (TTS) |
+| --- | --- | --- | --- | --- |
+| `openai` / `openai-responses` | ✅ `POST /images/generations`（自动处理 `b64_json` / `url` 与 `gpt-image-*` 兼容） | ✅ `POST /images/edits`（multipart） | ✅ `POST /audio/transcriptions`（multipart） | ✅ `POST /audio/speech`（二进制转分块 Base64） |
+| `gemini` | ✅ `generateContent`（`responseModalities: ['TEXT','IMAGE']`）与 Imagen `:predict` | ✅ `generateContent`（`inlineData` 图文输入输出；Imagen 抛 `unsupported`） | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` |
+| `anthropic` | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` | ❌ 抛 `unsupported` |
+| `workers-ai`（可选桥接） | ✅ 委托 `workers-ai.generateImage` | ✅ 委托 `workers-ai.editImage` | ✅ 委托 `workers-ai.transcribe` | ✅ 委托 `workers-ai.speak` |
+
+### 可选集成 `qflarebot-plugin-workers-ai`
+
+本插件声明了 `depends: { 'workers-ai': 'optional' }`，不直接导入 `qflarebot-plugin-workers-ai` 源码，也不重复实现 Cloudflare `ctx.ai` 适配器：
+
+- **未安装或停用 `workers-ai` 时**：本插件运行完全正常，「模型服务」保持干净；「Workers AI」页签仅显示一行未连接提示。
+- **安装并启用 `workers-ai` 后**：可在「Workers AI」页签查看其全部可用模型，并一键接入为 `llm` 统一别名（存入 `config.workers_ai_models`，与外部别名全局唯一且可设为各类默认模型）。
+- **流式兼容**：`llm.stream()` 命中 Workers AI 对话别名时，会自动调用 `workersAi.chat()` 并合成为 `reasoning_delta` / `text_delta` / `tool_call_delta` + `done` 事件序列，调用方无需特殊分支。
+- **视觉能力映射**：接入带 `vision` 能力的 Workers AI 对话模型时，会自动映射为 `llm` 的 `image` 能力，方便 Agent 等插件自动识别识图能力。
+- **错误归一化**：`WorkersAIError` 的全部错误码会自动映射为标准 `LLMErrorCode`（`unbound`/`disabled` → `config`，`unknown_model` → `unknown_model`，`bad_request`/`ssrf_blocked` → `bad_request`，`unsupported` → `unsupported`，`timeout` → `timeout`，`bad_response` → `bad_response`，`upstream` → `upstream`）。
+
 ### 工具调用
 
 工具定义随请求传入。插件负责协议转换，不执行工具。
@@ -443,7 +503,7 @@ Gemini 出站请求使用 REST 的 camelCase 字段（如 `functionCall`、`func
 - 单次调用实际生效的上限是 **20 秒**（`call_timeout_max`）：一次 QQ 事件里所有插件合计只有 30 秒，框架 25 秒就告警，28 秒会把预算吃光。填得再大也会被压到 20 秒。
 - 调用方传的 `timeout_ms` 同样受这个上限约束，压不到 20 秒以上。
 - 429、5xx 与网络错误使用配置中的重试次数；OpenAI 对明确的参数不兼容可修正请求再发，仍共用本次调用的超时。
-- 请求体上限 256 KB（按字节算）。非流式响应体上限 2 MB；流式累计文本/工具参数上限 8 MB；管理页拉模型列表上限 2 MB。
+- 请求体上限 256 KB（管理页多模态测试 `/api/test-media` 为 17 MB，以容纳改图同时上传最大 6 MiB 原图与 6 MiB 遮罩图的 Base64 载荷）。非流式对话响应体上限 2 MB；多模态图像 JSON 响应上限 12 MB；单张/单段二进制媒体输入与输出上限 6 MiB；流式累计文本/工具参数上限 8 MB；管理页拉模型列表上限 2 MB。
 - SSE 增量解析，限制单行缓冲。
 - 热路径只读取一次配置 KV，不写入 KV 或 D1。
 - 服务可在 handler、route、cron 中使用；Durable Object 的 `this.plugin` 不提供服务调用能力。
@@ -504,9 +564,11 @@ src/
   upstream.ts           上游错误映射与重试判断
   modelMetadata.ts      models.dev 元数据到模型配置的映射
   http.ts               JSON 响应、请求体限制、超时、脱敏
+  media.ts              多模态二进制媒体处理：分块 Base64、魔数嗅探、6 MiB 限流与严格 SSRF 拉取
+  workersAiBridge.ts    可选 workers-ai 插件桥接层（本地最小类型、错误映射与流式合成）
   sse.ts                SSE 增量解析
-  protocols/            Chat Completions / Responses / Anthropic / Gemini 适配器、思考等级翻译与注册表
-  routes.ts             管理页 API
+  protocols/            Chat Completions / Responses / Anthropic / Gemini 适配器、多模态协议与思考等级翻译
+  routes.ts             管理页 API（含 /api/workers-ai 与 /api/test-media）
   page.generated.ts     由 build-page.mjs 生成的页面，请勿手动修改
 web/                    配置页源码（TypeScript + DOM，build-page.mjs 打成单文件）
 scripts/

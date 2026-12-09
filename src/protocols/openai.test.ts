@@ -344,4 +344,28 @@ describe('openai 缓存统计、prompt_cache_key 与 stream_options', () => {
     expect(fallback).toBeDefined()
     expect(JSON.parse(fallback!.init.body as string)).not.toHaveProperty('stream_options')
   })
+
+  it('屏蔽 X-Goog-Api-Key 受管头，并对大小写不同的 Accept 去重覆写（P1-10）', () => {
+    const customTarget: Target = {
+      ...target,
+      provider: {
+        ...target.provider,
+        headers: {
+          'X-Goog-Api-Key': 'should-be-stripped',
+          Accept: 'application/vnd.custom+json',
+          'X-Tenant': 't1',
+        },
+      },
+    }
+    const chatReq = openai.buildChat(customTarget, { messages: [{ role: 'user', content: 'hi' }] }, false)
+    const chatHeaders = new Headers(chatReq.init.headers)
+    expect(chatHeaders.get('x-goog-api-key')).toBeNull()
+    expect(chatHeaders.get('accept')).toBe('application/vnd.custom+json')
+    expect(chatHeaders.get('x-tenant')).toBe('t1')
+
+    const listReq = openai.buildListModels(customTarget.provider)
+    const listHeaders = new Headers(listReq.init.headers)
+    expect(listHeaders.get('x-goog-api-key')).toBeNull()
+    expect(listHeaders.get('accept')).toBe('application/vnd.custom+json')
+  })
 })

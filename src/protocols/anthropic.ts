@@ -9,6 +9,7 @@ import {
   anthropicFinish,
   anthropicUsage,
   endpointUrl,
+  mergeCustomHeaders,
   modelsUrl,
   partUrl,
   textOf,
@@ -284,19 +285,6 @@ function mapToolChoice(choice: ToolChoice, thinkingOn: boolean): { value: unknow
 }
 
 /**
- * 用户自定义头。受管头一律丢掉：保存时 validateConfig 已把它们拦成 error，
- * 但 KV 里可能还有历史遗留配置，而 `Headers` 对大小写不同的同名键会合并成坏值。
- */
-const MANAGED_HEADERS = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'host', 'content-length', 'content-type'])
-
-function applyHeaders(headers: Record<string, string>, custom: Record<string, string> | undefined): void {
-  for (const [key, value] of Object.entries(custom ?? {})) {
-    if (MANAGED_HEADERS.has(key.toLowerCase())) continue
-    headers[key] = value
-  }
-}
-
-/**
  * 思考开启时 `temperature` / `top_p` 的可用区间。
  *
  * Anthropic 对 extended thinking 有**硬约束**：
@@ -319,12 +307,14 @@ const THINKING_TOP_P_MIN = 0.95
  * 由 `service.ts` 用 ctx.logger 落地；测试里也能直接收集。
  */
 function buildChat(target: Target, request: ChatRequest, stream: boolean, hooks: BuildHooks = {}): BuiltRequest {
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    accept: stream ? 'text/event-stream' : 'application/json',
-    'anthropic-version': VERSION,
-  }
-  applyHeaders(headers, target.provider.headers)
+  const headers = mergeCustomHeaders(
+    {
+      'content-type': 'application/json',
+      accept: stream ? 'text/event-stream' : 'application/json',
+      'anthropic-version': VERSION,
+    },
+    target.provider.headers,
+  )
   if (target.provider.api_key) headers['x-api-key'] = target.provider.api_key
 
   const mapped = mapMessages(request.messages)
@@ -511,8 +501,8 @@ function parseResponse(json: unknown): ParsedResponse {
 
 function upstreamOf(ctx: StreamContext | undefined): UpstreamContext {
   return {
-    provider: '',
-    alias: '',
+    provider: ctx?.provider ?? '',
+    alias: ctx?.alias ?? '',
     timeoutMs: 0,
     ...(ctx?.apiKey ? { apiKey: ctx.apiKey } : {}),
     ...(ctx?.secrets?.length ? { secrets: ctx.secrets } : {}),
@@ -645,11 +635,13 @@ async function* parseStream(
 }
 
 function buildListModels(provider: ProviderConfig): BuiltRequest {
-  const headers: Record<string, string> = {
-    accept: 'application/json',
-    'anthropic-version': VERSION,
-  }
-  applyHeaders(headers, provider.headers)
+  const headers = mergeCustomHeaders(
+    {
+      accept: 'application/json',
+      'anthropic-version': VERSION,
+    },
+    provider.headers,
+  )
   if (provider.api_key) headers['x-api-key'] = provider.api_key
   return { url: modelsUrl(provider.base_url), init: { method: 'GET', headers } }
 }

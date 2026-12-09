@@ -7,6 +7,7 @@ import { streamError, type UpstreamContext, type UpstreamRejection } from '../up
 import * as thinking from './thinking.js'
 import type { BuildHooks, BuiltRequest, ParsedResponse, ParsedStreamEvent, ProtocolAdapter, StreamContext, Target } from './types.js'
 import {
+  mergeCustomHeaders,
   modelsUrl,
   openAIEndpointUrl,
   openAIFinish,
@@ -124,24 +125,10 @@ function mapToolChoice(choice: ToolChoice): unknown {
   return { type: 'function', function: { name: choice.name } }
 }
 
-/**
- * 用户自定义头。受管头（Authorization / x-api-key / content-type 等）一律丢掉：
- * 保存时已被 validateConfig 拦成 error，但 KV 里可能还有历史遗留配置，
- * 而 `Headers` 对大小写不同的同名键会**合并**成 `"Bearer a, Bearer b"` 这种坏值。
- */
-function applyHeaders(headers: Record<string, string>, custom: Record<string, string> | undefined): void {
-  for (const [key, value] of Object.entries(custom ?? {})) {
-    if (MANAGED_HEADERS.has(key.toLowerCase())) continue
-    headers[key] = value
-  }
-}
-
-const MANAGED_HEADERS = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'host', 'content-length', 'content-type'])
-
 export function openAIHeaders(provider: ProviderConfig, headers: Record<string, string>): Record<string, string> {
-  applyHeaders(headers, provider.headers)
-  if (provider.api_key) headers['authorization'] = `Bearer ${provider.api_key}`
-  return headers
+  const out = mergeCustomHeaders(headers, provider.headers)
+  if (provider.api_key) out['authorization'] = `Bearer ${provider.api_key}`
+  return out
 }
 
 export function withoutRejectedSampling(
@@ -265,8 +252,8 @@ function parseResponse(json: unknown): ParsedResponse {
 /** 上游上下文；适配器用它给流内 error 的 message 脱敏 */
 function upstreamOf(ctx: StreamContext | undefined, target?: Target): UpstreamContext {
   return {
-    provider: target?.provider.id ?? '',
-    alias: target?.model.alias ?? '',
+    provider: target?.provider.id ?? ctx?.provider ?? '',
+    alias: target?.model.alias ?? ctx?.alias ?? '',
     timeoutMs: 0,
     ...(ctx?.apiKey ? { apiKey: ctx.apiKey } : {}),
     ...(ctx?.secrets?.length ? { secrets: ctx.secrets } : {}),

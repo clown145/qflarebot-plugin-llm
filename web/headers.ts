@@ -14,6 +14,7 @@ const MANAGED_HEADERS = new Set([
   'proxy-authorization',
   'x-api-key',
   'api-key',
+  'x-goog-api-key',
   'host',
   'content-length',
   'content-type',

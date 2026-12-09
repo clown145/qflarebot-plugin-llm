@@ -19,6 +19,8 @@ describe('插件定义', () => {
       'GET /api/config',
       'PUT /api/config',
       'POST /api/test',
+      'POST /api/test-media',
+      'GET /api/workers-ai',
       'POST /api/upstream-models',
     ])
   })
@@ -29,10 +31,11 @@ describe('插件定义', () => {
     expect(service).toBeInstanceOf(LLM)
   })
 
-  it('清单里不声明 depends（自己提供的服务不能声明成依赖）', () => {
+  it('清单里只声明可选依赖 workers-ai，不把自己提供的 llm 声明成依赖', () => {
     // `depends: { llm: '*' }` 会让全新安装在依赖检查阶段被判成 dependencies_missing（400），
     // 这是修复 `/llm` 命令时最容易走错的那条路。这里锁住 manifest 的形状。
-    expect(plugin.depends).toBeUndefined()
+    expect(plugin.depends).toEqual({ 'workers-ai': 'optional' })
+    expect(plugin.depends).not.toHaveProperty('llm')
   })
 })
 
@@ -197,8 +200,96 @@ describe('/llm 命令', () => {
     expect(out).toContain('全局')
   })
 
-  it('有中文别名 /llm 模型', () => {
-    const spec = plugin.commands!.llm as { aliases?: string[] }
+  it('有中文别名 /llm 模型，且仅限 bot_admin 执行（P0-5）', () => {
+    const spec = plugin.commands!.llm as { aliases?: string[]; permission?: string }
     expect(spec.aliases).toContain('llm 模型')
+    expect(spec.permission).toBe('bot_admin')
+  })
+
+  it('default_model 为空时不误标首个模型，/llm use 1 会真实写入 KV（P0-9）', async () => {
+    const { run, writes } = setup({ default_model: '' })
+    const listOut = await run('')
+    expect(listOut).not.toContain('👈')
+    expect(listOut).toContain('(未设置)')
+
+    const switchOut = await run('use 1')
+    expect(switchOut).toContain('已切换到「chat」')
+    expect(writes()).toBe(1)
+  })
+
+  it('workers-ai 就绪时 /llm 列出并可切换到桥接的 Workers AI 对话模型（且仍不依赖 ctx.service("llm")）', async () => {
+    let stored = sampleConfig({
+      workers_ai_models: [
+        { alias: 'cf-llama', target: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', kind: 'chat', enabled: true },
+        { alias: 'cf-flux', target: '@cf/black-forest-labs/flux-1-schnell', kind: 'image', enabled: true },
+      ],
+    })
+    let writes = 0
+    const mockWorkersAI = {
+      contractVersion: 1 as const,
+      async status() {
+        return {
+          bound: true,
+          enabled: true,
+          allowArbitraryModels: true,
+          defaultTimeoutMs: 15000,
+          defaults: { chat: 'cf-llama', image: '', 'image-edit': '', stt: '', tts: '', embedding: '' },
+          enabledCount: { chat: 1, image: 1, 'image-edit': 0, stt: 0, tts: 0, embedding: 0 },
+          totalEnabled: 2,
+        }
+      },
+    }
+    const base = createMockContext(plugin)
+    const ctx = {
+      ...base,
+      kv: {
+        ...base.kv,
+        async get() {
+          return JSON.stringify(stored)
+        },
+        async put(_key: string, value: unknown) {
+          writes += 1
+          stored = typeof value === 'string' ? (JSON.parse(value) as StoredConfig) : (value as StoredConfig)
+        },
+      },
+      service<T>(name: string): T {
+        if (name === 'workers-ai') return mockWorkersAI as unknown as T
+        throw new Error(`插件 llm 没有在 depends 中声明服务 ${name}`)
+      },
+    } as unknown as PluginContext<unknown>
+    const handler = commandHandler()
+
+    const listOut = await handler({ ctx, argText: '' })
+    expect(listOut).toContain('chat')
+    expect(listOut).toContain('fast')
+    expect(listOut).toContain('cf-llama')
+    expect(listOut).toContain('workers-ai')
+    // 非对话类型的 Workers AI 绑定不会泄漏进 /llm 列表
+    expect(listOut).not.toContain('cf-flux')
+
+    const switchOut = await handler({ ctx, argText: 'use cf-llama' })
+    expect(switchOut).toContain('已切换到「cf-llama」')
+    expect(writes).toBe(1)
+    expect(stored.default_model).toBe('cf-llama')
+
+    const afterOut = await handler({ ctx, argText: '' })
+    const marked = afterOut.split('\n').find((line) => line.includes('👈'))
+    expect(marked).toContain('cf-llama')
+  })
+
+  it('workers-ai 不可用（ctx.service 抛错）时隐藏桥接模型，外部模型仍可列出与切换', async () => {
+    const { run, writes } = setup({
+      workers_ai_models: [
+        { alias: 'cf-llama', target: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', kind: 'chat', enabled: true },
+      ],
+    })
+    const listOut = await run('')
+    expect(listOut).toContain('chat')
+    expect(listOut).toContain('fast')
+    expect(listOut).not.toContain('cf-llama')
+
+    const switchOut = await run('use fast')
+    expect(switchOut).toContain('已切换到「fast」')
+    expect(writes()).toBe(1)
   })
 })

@@ -1,6 +1,44 @@
 import type { ContentPart, FinishReason, MessageContent, Usage } from '../contract.js'
 import { asNumber, isRecord } from '../json.js'
 
+/** 所有协议统一受管的请求头：由适配器按 API Key 或请求体生成，禁止用户自定义头覆盖或拼出重复值 */
+export const MANAGED_HEADERS: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'api-key',
+  'x-goog-api-key',
+  'host',
+  'content-length',
+  'content-type',
+])
+
+/**
+ * 将用户自定义请求头合并进基础头集合：
+ * 1. 按大小写不敏感过滤受管头；
+ * 2. 写入前删除已有大小写不同的同名键，防止 Fetch `Headers` 将 `anthropic-version` / `Anthropic-Version`
+ *    或 `accept` / `Accept` 合并拼接成 `"2023-06-01, 2024-01-01"`。
+ */
+export function mergeCustomHeaders(
+  baseHeaders: Record<string, string>,
+  extraHeaders: Record<string, string> | undefined,
+  managedHeaders: ReadonlySet<string> = MANAGED_HEADERS,
+): Record<string, string> {
+  const out: Record<string, string> = { ...baseHeaders }
+  if (!extraHeaders) return out
+  for (const [rawKey, value] of Object.entries(extraHeaders)) {
+    const key = rawKey.trim()
+    if (!key) continue
+    const lower = key.toLowerCase()
+    if (managedHeaders.has(lower)) continue
+    for (const existing of Object.keys(out)) {
+      if (existing.toLowerCase() === lower) delete out[existing]
+    }
+    out[key] = value
+  }
+  return out
+}
+
 /** 去掉尾部斜杠；如果用户已经写到了具体端点，就不再重复拼。`?` 与 `#` 之后的部分原样保留 */
 export function endpointUrl(baseUrl: string, endpoint: string): string {
   const base = baseUrl.trim()

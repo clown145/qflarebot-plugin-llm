@@ -1,9 +1,10 @@
 import type { Logger } from '@qqbot/sdk'
-import { LLMError, errorMessage } from './errors.js'
-import { createAbortHandle, readJsonLimited, sleep, type AbortHandle } from './http.js'
+import { LLMError, errorMessage, withErrorAttribution } from './errors.js'
+import { createAbortHandle, readJsonLimited, safeDetail, sleep, type AbortHandle } from './http.js'
 import { LIMITS } from './config/types.js'
+import { readBytesLimited } from './media.js'
 import type { BuiltRequest } from './protocols/types.js'
-import { fetchError, retryDelay, shouldRetryStatus, upstreamError, type UpstreamContext } from './upstream.js'
+import { fetchError, retryDelay, secretList, shouldRetryStatus, upstreamError, type AbortState, type UpstreamContext } from './upstream.js'
 
 /** 非流式响应体上限；再大基本是上游故障，按 §9 的 CPU/内存预算不值得整个读进来 */
 export const MAX_RESPONSE_BYTES = LIMITS.response_max_bytes
@@ -15,12 +16,8 @@ export interface TransportOptions {
   timeoutMs: number
   maxRetries: number
   signal?: AbortSignal
-}
-
-/** 退避等待时用来判断「这次失败算超时还是调用方取消」的来源 */
-interface AbortState {
-  timedOut(): boolean
-  parentAborted(): boolean
+  /** 覆写本次请求的响应体字节上限（例如文生图/改图 JSON 响应携带 Base64 载荷时放宽到 12 MiB） */
+  maxResponseBytes?: number
 }
 
 function logRetry(options: TransportOptions, attempt: number, status: number | undefined, delay: number): void {
@@ -68,7 +65,7 @@ export async function fetchJson(built: BuiltRequest, options: TransportOptions):
       // redirect:'manual'：跨域 302 不会带走 x-api-key（Anthropic 唯一凭据）/Authorization；3xx 按上游错误处理
       const response = await fetchImpl(current.url, { ...current.init, signal: handle.signal, redirect: 'manual' })
       if (!response.ok) {
-        const { error, rejection } = await upstreamError(response, options.context)
+        const { error, rejection } = await upstreamError(response, options.context, handle)
         const corrected = response.status === 400 && !handle.signal.aborted ? current.onBadRequest?.(rejection) : undefined
         if (corrected) {
           current = corrected
@@ -84,12 +81,15 @@ export async function fetchJson(built: BuiltRequest, options: TransportOptions):
         throw error
       }
       try {
-        return await readJsonLimited(response, MAX_RESPONSE_BYTES)
+        return await readJsonLimited(response, options.maxResponseBytes ?? MAX_RESPONSE_BYTES)
       } catch (err) {
         if (handle.timedOut() || handle.parentAborted()) {
           throw fetchError(err, options.context, handle.timedOut(), handle.parentAborted())
         }
-        throw new LLMError('bad_response', `读取上游响应失败：${errorMessage(err)}`, {
+        if (err instanceof LLMError) {
+          throw withErrorAttribution(err, options.context.provider, options.context.alias)
+        }
+        throw new LLMError('bad_response', `读取上游响应失败：${safeDetail(errorMessage(err), secretList(options.context), 200)}`, {
           provider: options.context.provider,
           alias: options.context.alias,
           cause: err,
@@ -131,7 +131,7 @@ export async function openStream(
       // redirect:'manual'：跨域 302 不会带走 x-api-key（Anthropic 唯一凭据）/Authorization；3xx 按上游错误处理
       const response = await fetchImpl(current.url, { ...current.init, signal: handle.signal, redirect: 'manual' })
       if (!response.ok) {
-        const { error, rejection } = await upstreamError(response, options.context)
+        const { error, rejection } = await upstreamError(response, options.context, handle)
         const corrected = response.status === 400 && !handle.signal.aborted ? current.onBadRequest?.(rejection) : undefined
         if (corrected) {
           current = corrected
@@ -168,6 +168,72 @@ export async function openStream(
       throw mapped
     } finally {
       if (!handedOff) handle.cleanup()
+    }
+  }
+}
+
+/** 非流式二进制响应（例如 OpenAI /audio/speech）：复用同一套超时、重试、redirect:'manual' 与脱敏逻辑 */
+export async function fetchBinary(
+  built: BuiltRequest,
+  options: TransportOptions,
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  const deadline = Date.now() + options.timeoutMs
+  const maxBytes = options.maxResponseBytes ?? LIMITS.media_max_bytes
+  let current = built
+  let attempt = 0
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw timeout(options)
+    const handle = createAbortHandle(remaining, options.signal)
+    try {
+      const fetchImpl = options.fetch
+      const response = await fetchImpl(current.url, { ...current.init, signal: handle.signal, redirect: 'manual' })
+      if (!response.ok) {
+        const { error, rejection } = await upstreamError(response, options.context, handle)
+        const corrected = response.status === 400 && !handle.signal.aborted ? current.onBadRequest?.(rejection) : undefined
+        if (corrected) {
+          current = corrected
+          continue
+        }
+        if (attempt < options.maxRetries && shouldRetryStatus(response.status) && deadline - Date.now() > 1500) {
+          const delay = retryDelay(response.headers.get('retry-after'), attempt, deadline - Date.now())
+          logRetry(options, attempt, response.status, delay)
+          await backoff(delay, options, handle)
+          attempt += 1
+          continue
+        }
+        throw error
+      }
+      try {
+        const bytes = await readBytesLimited(response, maxBytes, 'bad_response')
+        const contentType = response.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
+        return { bytes, contentType }
+      } catch (err) {
+        if (handle.timedOut() || handle.parentAborted()) {
+          throw fetchError(err, options.context, handle.timedOut(), handle.parentAborted())
+        }
+        if (err instanceof LLMError) {
+          throw withErrorAttribution(err, options.context.provider, options.context.alias)
+        }
+        throw new LLMError('bad_response', `读取上游二进制响应失败：${safeDetail(errorMessage(err), secretList(options.context), 200)}`, {
+          provider: options.context.provider,
+          alias: options.context.alias,
+          cause: err,
+        })
+      }
+    } catch (err) {
+      if (err instanceof LLMError) throw err
+      const mapped = fetchError(err, options.context, handle.timedOut(), handle.parentAborted())
+      if (mapped.code === 'network' && attempt < options.maxRetries && deadline - Date.now() > 1500) {
+        const delay = retryDelay(null, attempt, deadline - Date.now())
+        logRetry(options, attempt, undefined, delay)
+        await backoff(delay, options, handle)
+        attempt += 1
+        continue
+      }
+      throw mapped
+    } finally {
+      handle.cleanup()
     }
   }
 }

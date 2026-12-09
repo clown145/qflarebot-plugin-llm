@@ -1,14 +1,25 @@
 import type { Route, RouteInput } from '@qqbot/sdk'
-import type { ApiError, ConfigGetResponse, ConfigPutResponse, MetaResponse, ModelsResponse, TestResponse } from './apiTypes.js'
-import { hasErrors, LIMITS, mergeSecrets, normalizeProvider, toPublicConfig, validateConfig, checkBaseUrl, droppedSecrets } from './config/index.js'
+import type {
+  ApiError,
+  ConfigGetResponse,
+  ConfigPutResponse,
+  MediaTestResponse,
+  MetaResponse,
+  ModelsResponse,
+  TestResponse,
+  WorkersAIStatusResponse,
+} from './apiTypes.js'
+import { hasErrors, LIMITS, mergeSecrets, MODEL_KINDS, normalizeProvider, toPublicConfig, validateConfig, checkBaseUrl, droppedSecrets } from './config/index.js'
 import { isProtocolId, type ConfigIssue, type PublicConfigInput, type StoredConfig } from './config/types.js'
 import { LLMError, errorMessage } from './errors.js'
 import { createAbortHandle, HttpError, json, readJson, readJsonLimited, readTextLimited, safeDetail, urlSecrets } from './http.js'
 import { isRecord } from './json.js'
 import { adapterFor, protocolMeta } from './protocols/registry.js'
+import { mergeCustomHeaders } from './protocols/shared.js'
 import { LLM } from './service.js'
 import { CONFIG_READ_FAILED, createConfigStore, fixedStore } from './store.js'
 import { PAGE_HTML } from './page.generated.js'
+import { tryGetWorkersAI } from './workersAiBridge.js'
 
 function statusFor(err: LLMError): number {
   if (err.code === 'rate_limit') return 429
@@ -28,7 +39,7 @@ function handle(fn: (input: RouteInput<unknown>) => Promise<Response>): (input: 
       if (err instanceof LLMError) {
         return json({ ok: false, error: err.message, code: err.code } satisfies ApiError, statusFor(err))
       }
-      input.ctx.logger.error('llm.route', { error: errorMessage(err) })
+      input.ctx.logger.error('llm.route', { error: safeDetail(errorMessage(err), [], 200) })
       return json({ ok: false, error: '服务器内部错误' } satisfies ApiError, 500)
     }
   }
@@ -57,6 +68,14 @@ function configInput(value: unknown): PublicConfigInput {
   value['models'].forEach((model, index) => {
     if (!isRecord(model)) throw new HttpError(400, `第 ${index + 1} 个模型必须是对象`)
   })
+  if (value['workers_ai_models'] !== undefined) {
+    if (!Array.isArray(value['workers_ai_models'])) {
+      throw new HttpError(400, 'config.workers_ai_models 必须是数组')
+    }
+    value['workers_ai_models'].forEach((binding, index) => {
+      if (!isRecord(binding)) throw new HttpError(400, `第 ${index + 1} 个 Workers AI 绑定必须是对象`)
+    })
+  }
   return value as unknown as PublicConfigInput
 }
 
@@ -126,6 +145,7 @@ export function createRoutes(): Route[] {
           plugin: { name: ctx.plugin.name, version: ctx.plugin.version },
           service: { name: 'llm', contractVersion: 1 },
           protocols: protocolMeta(),
+          model_kinds: MODEL_KINDS,
           limits: {
             timeout_min: LIMITS.timeout_min,
             timeout_max: LIMITS.timeout_max,
@@ -135,6 +155,7 @@ export function createRoutes(): Route[] {
             body_max_bytes: LIMITS.body_max_bytes,
             response_max_bytes: LIMITS.response_max_bytes,
             stream_max_bytes: LIMITS.stream_max_bytes,
+            media_max_bytes: LIMITS.media_max_bytes,
           },
         }
         return json(data)
@@ -231,10 +252,142 @@ export function createRoutes(): Route[] {
           ? fixedStore(storedFromDraft(configInput(body['draft']), current.config))
           : fixedStore(current.config)
 
-        const llm = new LLM({ store, logger: ctx.logger })
+        const { service: workersAi } = tryGetWorkersAI(ctx)
+        const llm = new LLM({ store, logger: ctx.logger, workersAi })
         const result = await llm.ping({ ...(alias ? { alias } : {}), ...(provider ? { provider } : {}) })
         const data: TestResponse = { ok: true, result }
         return json(data)
+      }),
+    },
+    {
+      method: 'POST',
+      path: '/api/test-media',
+      auth: 'admin',
+      handler: handle(async ({ ctx, request }) => {
+        const body = bodyRecord(await readJson(request, LIMITS.media_test_body_max_bytes))
+        const kind = typeof body['kind'] === 'string' ? body['kind'] : ''
+        const alias = typeof body['alias'] === 'string' && body['alias'].trim() ? body['alias'].trim() : undefined
+
+        const current = await createConfigStore(ctx).read()
+        if (current.readFailed) throw new HttpError(503, CONFIG_READ_FAILED)
+        if (body['draft'] === undefined && current.corrupt) {
+          throw new HttpError(400, '配置损坏；请重新保存')
+        }
+        const store = body['draft'] !== undefined
+          ? fixedStore(storedFromDraft(configInput(body['draft']), current.config))
+          : fixedStore(current.config)
+        const { service: workersAi } = tryGetWorkersAI(ctx)
+        const llm = new LLM({ store, logger: ctx.logger, workersAi })
+
+        if (kind === 'image') {
+          const prompt = typeof body['prompt'] === 'string' ? body['prompt'].trim() : ''
+          const size = typeof body['size'] === 'string' && body['size'].trim() ? body['size'].trim() : undefined
+          const aspectRatio = typeof body['aspect_ratio'] === 'string' && body['aspect_ratio'].trim() ? body['aspect_ratio'].trim() : undefined
+          const result = await llm.generateImage({
+            ...(alias ? { model: alias } : {}),
+            prompt,
+            ...(size ? { size } : {}),
+            ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+            signal: request.signal,
+          })
+          const data: MediaTestResponse = { ok: true, kind: 'image', result }
+          return json(data)
+        }
+
+        if (kind === 'image-edit') {
+          const prompt = typeof body['prompt'] === 'string' ? body['prompt'].trim() : ''
+          const image = typeof body['image'] === 'string' ? body['image'] : ''
+          const mask = typeof body['mask'] === 'string' && body['mask'].trim() ? body['mask'] : undefined
+          const size = typeof body['size'] === 'string' && body['size'].trim() ? body['size'].trim() : undefined
+          const aspectRatio = typeof body['aspect_ratio'] === 'string' && body['aspect_ratio'].trim() ? body['aspect_ratio'].trim() : undefined
+          const result = await llm.editImage({
+            ...(alias ? { model: alias } : {}),
+            prompt,
+            image,
+            ...(mask ? { mask } : {}),
+            ...(size ? { size } : {}),
+            ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+            signal: request.signal,
+          })
+          const data: MediaTestResponse = { ok: true, kind: 'image-edit', result }
+          return json(data)
+        }
+
+        if (kind === 'stt') {
+          const audio = typeof body['audio'] === 'string' ? body['audio'] : ''
+          const language = typeof body['language'] === 'string' && body['language'].trim() ? body['language'].trim() : undefined
+          const prompt = typeof body['prompt'] === 'string' && body['prompt'].trim() ? body['prompt'].trim() : undefined
+          const result = await llm.transcribe({
+            ...(alias ? { model: alias } : {}),
+            audio,
+            ...(language ? { language } : {}),
+            ...(prompt ? { prompt } : {}),
+            signal: request.signal,
+          })
+          const data: MediaTestResponse = { ok: true, kind: 'stt', result }
+          return json(data)
+        }
+
+        if (kind === 'tts') {
+          const text = typeof body['text'] === 'string' ? body['text'].trim() : ''
+          const voice = typeof body['voice'] === 'string' && body['voice'].trim() ? body['voice'].trim() : undefined
+          const lang = typeof body['lang'] === 'string' && body['lang'].trim() ? body['lang'].trim() : undefined
+          const format = typeof body['format'] === 'string' && body['format'].trim() ? body['format'].trim() : undefined
+          const speed = typeof body['speed'] === 'number' && Number.isFinite(body['speed']) ? body['speed'] : undefined
+          const result = await llm.speak({
+            ...(alias ? { model: alias } : {}),
+            text,
+            ...(voice ? { voice } : {}),
+            ...(lang ? { lang } : {}),
+            ...(format ? { format } : {}),
+            ...(speed !== undefined ? { speed } : {}),
+            signal: request.signal,
+          })
+          const data: MediaTestResponse = { ok: true, kind: 'tts', result }
+          return json(data)
+        }
+
+        throw new HttpError(400, 'kind 必须是 image / image-edit / stt / tts')
+      }),
+    },
+    {
+      method: 'GET',
+      path: '/api/workers-ai',
+      auth: 'admin',
+      handler: handle(async ({ ctx }) => {
+        const probe = tryGetWorkersAI(ctx)
+        if (!probe.service) {
+          const data: WorkersAIStatusResponse = {
+            ok: true,
+            installed: false,
+            ready: false,
+            ...(probe.reason ? { reason: probe.reason } : {}),
+            status: null,
+            models: [],
+          }
+          return json(data)
+        }
+        try {
+          const [status, models] = await Promise.all([probe.service.status(), probe.service.listModels()])
+          const data: WorkersAIStatusResponse = {
+            ok: true,
+            installed: true,
+            ready: Boolean(status.bound && status.enabled),
+            status,
+            models,
+          }
+          return json(data)
+        } catch (err) {
+          const data: WorkersAIStatusResponse = {
+            ok: true,
+            installed: true,
+            ready: false,
+            reason: safeDetail(errorMessage(err), [], 200),
+            status: null,
+            models: [],
+          }
+          return json(data)
+        }
       }),
     },
     {
@@ -267,6 +420,13 @@ export function createRoutes(): Route[] {
           if (reused) provider.api_key = reused
         }
 
+        const rawHeaderValues = Object.values(provider.headers ?? {})
+        if (provider.headers) {
+          const sanitizedHeaders = mergeCustomHeaders({}, provider.headers)
+          if (Object.keys(sanitizedHeaders).length) provider.headers = sanitizedHeaders
+          else delete provider.headers
+        }
+
         const adapter = adapterFor(provider.protocol)
         const built = adapter.buildListModels(provider)
         const handleAbort = createAbortHandle(15000, request.signal)
@@ -274,7 +434,7 @@ export function createRoutes(): Route[] {
         // 过去连接失败分支只做 truncate，`?key=…` 形式的密钥原样回给页面（实测泄漏）。
         const secretValues = [
           provider.api_key,
-          ...Object.values(provider.headers ?? {}),
+          ...rawHeaderValues,
           ...urlSecrets(provider.base_url),
         ]
         try {
@@ -287,12 +447,14 @@ export function createRoutes(): Route[] {
           }
           if (!response.ok) {
             const text = await readTextLimited(response, 4096).catch(() => '')
+            if (handleAbort.timedOut()) throw new HttpError(504, '拉取模型超时（15 秒）')
             throw new HttpError(502, `拉取模型失败（HTTP ${response.status}）${text ? `：${safeDetail(text, secretValues, 200)}` : ''}`)
           }
           let jsonBody: unknown
           try {
             jsonBody = await readJsonLimited(response, LIMITS.models_response_max_bytes)
           } catch (err) {
+            if (handleAbort.timedOut()) throw new HttpError(504, '拉取模型超时（15 秒）')
             throw new HttpError(502, `解析模型列表失败：${safeDetail(errorMessage(err), secretValues, 200)}`)
           }
           const data: ModelsResponse = { ok: true, models: adapter.parseListModels(jsonBody) }

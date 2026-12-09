@@ -22,8 +22,9 @@ export type * from './contract.js'
 export default definePlugin({
   name: 'llm',
   displayName: 'LLM 接口',
-  description: '统一管理大模型供应商与模型别名，向其他插件提供 llm 服务（含工具调用与多模态透传）；不含聊天逻辑',
+  description: '统一管理大模型供应商与模型别名，向其他插件提供对话、文生图、改图、语音识别与语音合成服务，可选桥接 workers-ai',
   apiVersion: 1,
+  depends: { 'workers-ai': 'optional' },
   permissions: ['net', 'kv'],
   // 面板侧栏目前对插件页面固定用一个图标，不读 ui.icon，所以这里不声明
   ui: { path: '/ui/', title: 'LLM 接口' },
@@ -59,6 +60,7 @@ export default definePlugin({
       description: '查看或切换默认模型',
       usage: '/llm [use <序号或别名>]',
       aliases: ['llm 模型'],
+      permission: 'bot_admin',
       async handler({ ctx, argText }) {
         // **不能写成 `ctx.service<LLM>('llm')`。**
         //

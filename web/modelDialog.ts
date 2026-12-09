@@ -1,6 +1,14 @@
-import type { Capability } from '../src/contract.js'
+import type { Capability, ModelKind } from '../src/contract.js'
 import type { ModelConfig, ProtocolId } from '../src/config/types.js'
-import { CAPABILITY_VALUES, REASONING_EFFORTS, capabilitiesOf, type ReasoningEffort } from '../src/config/types.js'
+import {
+  CAPABILITY_VALUES,
+  MODEL_KINDS,
+  REASONING_EFFORTS,
+  capabilitiesOf,
+  defaultFieldForKind,
+  modelKindOf,
+  type ReasoningEffort,
+} from '../src/config/types.js'
 import type { MetadataField, MetadataResolution, ModelCatalog } from '../src/modelMetadata.js'
 import { resolveModelMetadata, withMetadata } from '../src/modelMetadata.js'
 import { toast } from './api.js'
@@ -12,7 +20,25 @@ import { aliasBase } from './providerDraft.js'
 import { updateConfig } from './save.js'
 import { state } from './state.js'
 import type { AppConfigDraft } from './types.js'
-import { clone, uniqueAlias } from './types.js'
+import { clone, uniqueAliasAcross } from './types.js'
+
+const KIND_OPTIONS: ReadonlyArray<{ value: ModelKind; label: string }> = [
+  { value: 'chat', label: '对话（Chat）' },
+  { value: 'image', label: '文生图（Image）' },
+  { value: 'image-edit', label: '改图（Image Edit）' },
+  { value: 'stt', label: '语音识别（STT）' },
+  { value: 'tts', label: '语音合成（TTS）' },
+]
+
+const KIND_PLACEHOLDERS: Record<ModelKind, string> = {
+  chat: '例如 deepseek-chat',
+  image: '例如 gpt-image-1',
+  'image-edit': '例如 gpt-image-1',
+  stt: '例如 whisper-1',
+  tts: '例如 tts-1',
+}
+
+const PROTOCOL_COMPAT_HINT = 'OpenAI 兼容支持全部类型；Google Gemini 支持对话/文生图/改图；Anthropic 仅支持对话'
 
 const LABELS: Record<Capability, string> = {
   text: '文本',
@@ -89,13 +115,14 @@ export function openModelDialog(options: ModelDialogOptions): void {
     : { alias: '', provider: preferred, model: '', enabled: true }
 
   const protocolOf = (): ProtocolId => config.providers.find((item) => item.id === draft.provider)?.protocol ?? 'openai'
+  const initialKind = modelKindOf(draft)
   let caps = new Set<Capability>(draft.capabilities?.length ? draft.capabilities : capabilitiesOf(protocolOf()))
   caps.add('text')
   let aliasTouched = Boolean(existing)
   const pendingKey = `model-dialog-${++dialogSeed}`
   let mounted = false
   let baseline = ''
-  const snapshot = (): string => JSON.stringify([provider.value, upstream.value, alias.value,
+  const snapshot = (): string => JSON.stringify([provider.value, kindSelect.value, upstream.value, alias.value,
     contextWindow.value, maxOutput.value, maxTokens.value, temperature.value, effort.value,
     enabled.checked, [...caps].sort()])
   function syncDirty(): void {
@@ -110,7 +137,12 @@ export function openModelDialog(options: ModelDialogOptions): void {
     provider.append(h('option', { value: item.id, text: item.name || item.id, selected: item.id === draft.provider }))
   }
 
-  const upstream = h('input', { value: draft.model, placeholder: '例如 deepseek-chat' })
+  const kindSelect = h('select')
+  for (const item of KIND_OPTIONS) {
+    kindSelect.append(h('option', { value: item.value, text: item.label, selected: item.value === initialKind }))
+  }
+
+  const upstream = h('input', { value: draft.model, placeholder: KIND_PLACEHOLDERS[initialKind] })
   const alias = h('input', { value: draft.alias, placeholder: '留空会自动生成' })
   const contextWindow = h('input', { type: 'number', attrs: { min: '1', max: '10000000', step: '1' }, value: draft.context_window ?? '', placeholder: '如 128000' })
   const maxOutput = h('input', { type: 'number', attrs: { min: '1', max: '1000000', step: '1' }, value: draft.max_output_tokens ?? '', placeholder: '如 8192' })
@@ -125,9 +157,38 @@ export function openModelDialog(options: ModelDialogOptions): void {
   const enabled = switchControl(draft.enabled)
   const capBox = h('div', { class: 'chip-row' })
 
+  const kindHint = h('p', { class: 'small muted kind-hint', text: PROTOCOL_COMPAT_HINT, style: 'display:none' })
   const metaText = h('div', { class: 'small muted' })
   const metaActions = h('div', { class: 'metadata-actions' })
   const metaBox = h('div', { class: 'metadata-hint', style: 'display:none' }, metaText, metaActions)
+
+  const contextSection = h(
+    'div',
+    { class: 'grid', style: 'margin-top:12px' },
+    field('上下文窗口', contextWindow, 'tokens；未知可留空'),
+    field('模型输出上限', maxOutput, 'tokens；未知可留空'),
+  )
+  const capSection = h(
+    'div',
+    { class: 'field', style: 'margin-top:12px' },
+    h('label', { text: '能力' }),
+    capBox,
+    h('span', { class: 'desc', text: '点击切换；JSON 输出在 Anthropic 协议下不可用。' }),
+  )
+  const advancedSection = h(
+    'details',
+    { class: 'advanced' },
+    h('summary', { text: '请求默认值' }),
+    h(
+      'div',
+      { class: 'grid' },
+      field('默认 max_tokens', maxTokens, '调用方不传时使用，可被覆盖'),
+      field('默认温度', temperature, '0–2，留空用上游默认'),
+      field('思考等级', effort, '深度推理用的预算；留空不干预。各协议自动换算'),
+    ),
+  )
+
+  const currentKind = (): ModelKind => (kindSelect.value as ModelKind) || 'chat'
 
   let lookupTimer: number | undefined
   let lookupSeq = 0
@@ -271,6 +332,7 @@ export function openModelDialog(options: ModelDialogOptions): void {
     metaBox.style.display = 'none'
     metaText.textContent = ''
     metaActions.replaceChildren()
+    if (currentKind() !== 'chat') return
     const id = upstream.value.trim()
     if (!id) return
     const seq = lookupSeq
@@ -279,11 +341,28 @@ export function openModelDialog(options: ModelDialogOptions): void {
     lookupTimer = window.setTimeout(() => void lookup(id, seq, false), 450)
   }
 
+  function syncKindVisibility(): void {
+    const kind = currentKind()
+    const isChat = kind === 'chat'
+    upstream.placeholder = KIND_PLACEHOLDERS[kind]
+    contextSection.style.display = isChat ? '' : 'none'
+    capSection.style.display = isChat ? '' : 'none'
+    advancedSection.style.display = isChat ? '' : 'none'
+    kindHint.style.display = isChat ? 'none' : ''
+    if (!isChat) {
+      window.clearTimeout(lookupTimer)
+      lookupSeq += 1
+      metaBox.style.display = 'none'
+      metaText.textContent = ''
+      metaActions.replaceChildren()
+    }
+  }
+
   function syncAlias(): void {
     if (aliasTouched || existing) return
     const id = upstream.value.trim()
     if (!id) return
-    alias.value = uniqueAlias(config.models, aliasBase(id))
+    alias.value = uniqueAliasAcross(config.models, config.workers_ai_models, aliasBase(id))
   }
 
   upstream.addEventListener('input', () => {
@@ -298,6 +377,11 @@ export function openModelDialog(options: ModelDialogOptions): void {
     renderCaps()
     scheduleLookup()
   })
+  kindSelect.addEventListener('change', () => {
+    syncKindVisibility()
+    if (currentKind() === 'chat') scheduleLookup()
+    syncDirty()
+  })
   contextWindow.addEventListener('input', () => {
     const value = readNumber(contextWindow, false, true)
     draft.context_window = typeof value === 'number' ? value : undefined
@@ -308,6 +392,7 @@ export function openModelDialog(options: ModelDialogOptions): void {
   })
 
   renderCaps()
+  syncKindVisibility()
 
   /**
    * 保存状态机：保存开始后锁住所有关闭路径（取消按钮、右上角关闭、Esc 的 cancel 事件），
@@ -347,37 +432,21 @@ export function openModelDialog(options: ModelDialogOptions): void {
       ),
       h(
         'div',
-        { class: 'grid grid-3' },
+        { class: 'grid' },
         field('供应商', provider),
-        field('上游模型', upstream),
-        field('别名', alias, '调用方使用的名字，全局唯一'),
+        field('模型类型', kindSelect),
       ),
-      metaBox,
       h(
         'div',
         { class: 'grid', style: 'margin-top:12px' },
-        field('上下文窗口', contextWindow, 'tokens；未知可留空'),
-        field('模型输出上限', maxOutput, 'tokens；未知可留空'),
+        field('上游模型', upstream),
+        field('别名', alias, '调用方使用的名字，全局唯一'),
       ),
-      h(
-        'div',
-        { class: 'field', style: 'margin-top:12px' },
-        h('label', { text: '能力' }),
-        capBox,
-        h('span', { class: 'desc', text: '点击切换；JSON 输出在 Anthropic 协议下不可用。' }),
-      ),
-      h(
-        'details',
-        { class: 'advanced' },
-        h('summary', { text: '请求默认值' }),
-        h(
-          'div',
-          { class: 'grid' },
-          field('默认 max_tokens', maxTokens, '调用方不传时使用，可被覆盖'),
-          field('默认温度', temperature, '0–2，留空用上游默认'),
-          field('思考等级', effort, '深度推理用的预算；留空不干预。各协议自动换算'),
-        ),
-      ),
+      kindHint,
+      metaBox,
+      contextSection,
+      capSection,
+      advancedSection,
       h('div', { class: 'switch-row' }, switchLabel(enabled, '启用这个别名')),
       errorSummary,
     ),
@@ -392,13 +461,15 @@ export function openModelDialog(options: ModelDialogOptions): void {
         save.addEventListener('click', async () => {
           if (saving) return
           errorSummary.textContent = ''
+          const selectedKind = currentKind()
+          const isChat = selectedKind === 'chat'
           let nextAlias = alias.value.trim()
           const nextModel = upstream.value.trim()
           if (!nextModel) { fieldError(upstream, '请填写上游模型名'); return }
           // README 承诺「留空会按模型名自动生成」：手动清空后保存同样回填，
           // 而不是只在输入上游模型名时实时同步（syncAlias 只在 aliasTouched=false 时跑）
           if (!nextAlias && nextModel) {
-            nextAlias = uniqueAlias(config.models, aliasBase(nextModel))
+            nextAlias = uniqueAliasAcross(config.models, config.workers_ai_models, aliasBase(nextModel))
             alias.value = nextAlias
           }
           if (!nextAlias) {
@@ -409,7 +480,11 @@ export function openModelDialog(options: ModelDialogOptions): void {
             fieldError(alias, '别名需以字母或数字开头，只能用字母、数字、.、_、:、-，最多 40 个字符')
             return
           }
-          if (config.models.some((item) => item.alias === nextAlias && !(item.alias === originalAlias && item.provider === originalProvider))) {
+          const workersAi = state.config?.workers_ai_models ?? config.workers_ai_models ?? []
+          if (
+            config.models.some((item) => item.alias === nextAlias && !(item.alias === originalAlias && item.provider === originalProvider)) ||
+            workersAi.some((item) => item.alias === nextAlias)
+          ) {
             fieldError(alias, `模型别名 ${nextAlias} 已存在`)
             return
           }
@@ -417,45 +492,56 @@ export function openModelDialog(options: ModelDialogOptions): void {
             fieldError(provider, '供应商不存在，请重新选择')
             return
           }
-          const tokens = readNumber(maxTokens, false, true)
-          const temp = readNumber(temperature, true, false)
-          const context = readNumber(contextWindow, false, true)
-          const output = readNumber(maxOutput, false, true)
-          if (tokens === null || temp === null || context === null || output === null) {
-            const invalid = tokens === null ? maxTokens : temp === null ? temperature : context === null ? contextWindow : maxOutput
-            fieldError(invalid, invalid === temperature ? '请输入 0–2 之间的数字' : '请输入大于 0 的整数')
-            return
-          }
-          if (tokens !== undefined && tokens > (state.meta?.limits.max_tokens_max ?? 131072)) {
-            fieldError(maxTokens, '默认 max_tokens 超出上限')
-            return
-          }
-          if (temp !== undefined && temp > 2) {
-            fieldError(temperature, '温度应在 0–2 之间')
-            return
-          }
-          if (context !== undefined && context > 10_000_000) {
-            fieldError(contextWindow, '上下文窗口超出上限')
-            return
-          }
-          if (output !== undefined && output > 1_000_000) {
-            fieldError(maxOutput, '模型输出上限超出上限')
-            return
-          }
 
-          const next: ModelConfig = {
-            alias: nextAlias,
-            provider: draft.provider,
-            model: nextModel,
-            enabled: enabled.checked,
-            capabilities: CAPABILITY_VALUES.filter((item) => caps.has(item)),
+          let next: ModelConfig
+          if (isChat) {
+            const tokens = readNumber(maxTokens, false, true)
+            const temp = readNumber(temperature, true, false)
+            const context = readNumber(contextWindow, false, true)
+            const output = readNumber(maxOutput, false, true)
+            if (tokens === null || temp === null || context === null || output === null) {
+              const invalid = tokens === null ? maxTokens : temp === null ? temperature : context === null ? contextWindow : maxOutput
+              fieldError(invalid, invalid === temperature ? '请输入 0–2 之间的数字' : '请输入大于 0 的整数')
+              return
+            }
+            if (tokens !== undefined && tokens > (state.meta?.limits.max_tokens_max ?? 131072)) {
+              fieldError(maxTokens, '默认 max_tokens 超出上限')
+              return
+            }
+            if (temp !== undefined && temp > 2) {
+              fieldError(temperature, '温度应在 0–2 之间')
+              return
+            }
+            if (context !== undefined && context > 10_000_000) {
+              fieldError(contextWindow, '上下文窗口超出上限')
+              return
+            }
+            if (output !== undefined && output > 1_000_000) {
+              fieldError(maxOutput, '模型输出上限超出上限')
+              return
+            }
+            next = {
+              alias: nextAlias,
+              provider: draft.provider,
+              model: nextModel,
+              enabled: enabled.checked,
+              capabilities: CAPABILITY_VALUES.filter((item) => caps.has(item)),
+            }
+            if (tokens !== undefined) next.max_tokens = tokens
+            if (temp !== undefined) next.temperature = temp
+            // 空选项 = 不干预：不给字段，而不是给 undefined（JSON 往返时会丢）
+            if (effort.value) next.reasoning_effort = effort.value as ReasoningEffort
+            if (context !== undefined) next.context_window = context
+            if (output !== undefined) next.max_output_tokens = output
+          } else {
+            next = {
+              alias: nextAlias,
+              provider: draft.provider,
+              model: nextModel,
+              kind: selectedKind,
+              enabled: enabled.checked,
+            }
           }
-          if (tokens !== undefined) next.max_tokens = tokens
-          if (temp !== undefined) next.temperature = temp
-          // 空选项 = 不干预：不给字段，而不是给 undefined（JSON 往返时会丢）
-          if (effort.value) next.reasoning_effort = effort.value as ReasoningEffort
-          if (context !== undefined) next.context_window = context
-          if (output !== undefined) next.max_output_tokens = output
 
           // 打开弹窗时的记录还在不在？不在说明别处已经删掉/改掉了这个模型，
           // 此时再 push 会凭空多出一条，所以提示用户刷新。
@@ -478,6 +564,8 @@ export function openModelDialog(options: ModelDialogOptions): void {
           try {
             ok = await updateConfig(
               (target) => {
+                const nextKind = modelKindOf(next)
+                const nextDefaultField = defaultFieldForKind(nextKind)
                 if (existing) {
                   // 用打开弹窗时记录的原始 alias + provider 定位；输入框里的值可能已经被改过
                   const index = target.models.findIndex(
@@ -488,10 +576,22 @@ export function openModelDialog(options: ModelDialogOptions): void {
                     return
                   }
                   target.models[index] = clone(next)
-                  if (target.default_model === originalAlias && originalAlias !== next.alias) target.default_model = next.alias
+                  if (originalAlias) {
+                    for (const k of MODEL_KINDS) {
+                      const df = defaultFieldForKind(k)
+                      if (target[df] === originalAlias) {
+                        if (k !== nextKind) {
+                          if (df === 'default_model') target.default_model = ''
+                          else delete target[df]
+                        } else if (originalAlias !== next.alias) {
+                          target[df] = next.alias
+                        }
+                      }
+                    }
+                  }
                 } else {
                   target.models.push(clone(next))
-                  if (!target.default_model) target.default_model = next.alias
+                  if (!target[nextDefaultField]) target[nextDefaultField] = next.alias
                 }
               },
               { success: existing ? '模型已更新' : '模型已添加' },

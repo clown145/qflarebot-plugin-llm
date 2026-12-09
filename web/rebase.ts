@@ -13,9 +13,20 @@ import type { ProviderDraft } from './types.js'
 /** 默认设置的草稿形状（与 web/views/settings.ts 保持一致） */
 export interface SettingsDraftLike {
   default_model: string
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
   request_timeout_ms: number
   max_retries: number
 }
+
+const OPTIONAL_SETTINGS_FIELDS = [
+  'default_image_model',
+  'default_image_edit_model',
+  'default_stt_model',
+  'default_tts_model',
+] as const
 
 /** 供应商里由后端保存、可以被 rebase 的字段；api_key / clear_key / api_key_set 单独处理 */
 const PROVIDER_FIELDS = ['name', 'protocol', 'base_url', 'timeout_ms', 'enabled', 'headers', 'allow_http'] as const
@@ -69,11 +80,16 @@ export function rebaseSettingsDraft(
   next: SettingsDraftLike,
 ): SettingsDraftLike {
   if (!previous) return { ...draft }
-  return {
+  const out: SettingsDraftLike = {
     default_model: sameValue(draft.default_model, previous.default_model) ? next.default_model : draft.default_model,
     request_timeout_ms: sameValue(draft.request_timeout_ms, previous.request_timeout_ms)
       ? next.request_timeout_ms
       : draft.request_timeout_ms,
     max_retries: sameValue(draft.max_retries, previous.max_retries) ? next.max_retries : draft.max_retries,
   }
+  for (const field of OPTIONAL_SETTINGS_FIELDS) {
+    const value = sameValue(draft[field], previous[field]) ? next[field] : draft[field]
+    if (value !== undefined) out[field] = value
+  }
+  return out
 }

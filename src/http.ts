@@ -1,5 +1,6 @@
 /** HTTP 小工具：JSON 响应、请求体上限、超时/取消、错误体截断与脱敏。 */
 
+import { LLMError } from './errors.js'
 import { redact, redactAll } from './redact.js'
 
 export class HttpError extends Error {
@@ -100,8 +101,49 @@ export async function readTextLimited(response: Response, maxBytes: number): Pro
   }
 }
 
+function formatByteLimit(maxBytes: number): string {
+  if (maxBytes >= 1024 * 1024 && maxBytes % (1024 * 1024) === 0) {
+    return `${maxBytes / (1024 * 1024)} MB`
+  }
+  if (maxBytes >= 1024 && maxBytes % 1024 === 0) {
+    return `${maxBytes / 1024} KB`
+  }
+  return `${maxBytes} 字节`
+}
+
 export async function readJsonLimited(response: Response, maxBytes: number): Promise<unknown> {
-  const text = await readTextLimited(response, maxBytes)
+  const declared = Number(response.headers.get('content-length') ?? '0')
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {})
+    throw new LLMError('bad_response', `上游响应体积超过上限（${formatByteLimit(maxBytes)}）`)
+  }
+  if (!response.body) {
+    throw new Error('上游返回的不是合法 JSON')
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  let bytes = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      bytes += value.byteLength
+      if (bytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new LLMError('bad_response', `上游响应体积超过上限（${formatByteLimit(maxBytes)}）`)
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    text += decoder.decode()
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      // ignore
+    }
+  }
   try {
     return JSON.parse(text)
   } catch {
@@ -186,9 +228,14 @@ export function truncate(text: string, max = 400): string {
   return clean.length > max ? `${clean.slice(0, max)}…` : clean
 }
 
-/** 截断 + 脱敏，错误消息进日志和跨插件异常前的统一出口 */
+/** 剥离文本中 HTTP(S) URL 的查询串与片段，避免预签名 URL（?sig=… / ?X-Amz-Signature=…）或 ?key=… 泄漏 */
+export function stripUrlQuery(text: string): string {
+  return text.replace(/(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>)\]}]*/gi, '$1')
+}
+
+/** 截断 + 剥离 URL 查询串 + 脱敏，错误消息进日志和跨插件异常前的统一出口 */
 export function safeDetail(text: string, secrets: ReadonlyArray<string | undefined> = [], max = 400): string {
-  return truncate(redactAll(text, secrets), max)
+  return truncate(redactAll(stripUrlQuery(text), secrets), max)
 }
 
 /**

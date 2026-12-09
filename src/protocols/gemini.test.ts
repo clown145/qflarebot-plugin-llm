@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { LLMError } from '../errors.js'
 import { gemini } from './gemini.js'
 import type { ParsedStreamEvent, Target } from './types.js'
 
@@ -940,5 +941,130 @@ describe('extra_body 的 thinkingBudget 也要与 maxOutputTokens 自洽', () =>
       extra_body: { generationConfig: { thinkingConfig: { includeThoughts: true } } },
     }, false))
     expect(body.generationConfig.thinkingConfig).toEqual({ includeThoughts: true })
+  })
+})
+
+describe('Gemini 错误脱敏、promptFeedback 安全拦截与自定义头去重（P1-9 / P1-10 / P1-12）', () => {
+  it('parseResponse 遇到 json.error 时使用传入 ctx 脱敏 apiKey / secrets 并附带 provider / alias（P1-9）', () => {
+    const apiKey = 'my-gemini-key-secret-001'
+    const headerSecret = 'custom-gw-token-999999'
+    const querySecret = 'query-secret-abcdef123'
+    let caught: unknown
+    try {
+      gemini.parseResponse(
+        {
+          error: {
+            code: 401,
+            message: `Invalid key ${apiKey}, header=${headerSecret}, url=https://gw.test/v1beta?key=${querySecret}&sig=short`,
+          },
+        },
+        {
+          provider: 'gem',
+          alias: 'g-chat',
+          apiKey,
+          secrets: [headerSecret, querySecret],
+        },
+      )
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(LLMError)
+    const llmErr = caught as LLMError
+    expect(llmErr.code).toBe('auth')
+    expect(llmErr.provider).toBe('gem')
+    expect(llmErr.alias).toBe('g-chat')
+    expect(llmErr.message).not.toContain(apiKey)
+    expect(llmErr.message).not.toContain(headerSecret)
+    expect(llmErr.message).not.toContain(querySecret)
+    expect(llmErr.message).not.toContain('sig=short')
+  })
+
+  it('parseResponse 在 candidates 为空且存在 promptFeedback.blockReason / prompt_feedback.block_reason 时抛明确安全拦截错误（P1-12）', () => {
+    expect(() =>
+      gemini.parseResponse(
+        {
+          candidates: [],
+          promptFeedback: { blockReason: 'SAFETY', blockReasonMessage: 'Harmful content detected' },
+        },
+        { provider: 'gem', alias: 'g-chat' },
+      ),
+    ).toThrow(
+      expect.objectContaining({
+        code: 'bad_response',
+        provider: 'gem',
+        alias: 'g-chat',
+        detail: 'SAFETY',
+        message: expect.stringContaining('请求被上游安全策略拦截：SAFETY'),
+      }),
+    )
+
+    expect(() =>
+      gemini.parseResponse(
+        {
+          prompt_feedback: { block_reason: 'PROHIBITED_CONTENT' },
+        },
+        { provider: 'gem', alias: 'g-chat' },
+      ),
+    ).toThrow(
+      expect.objectContaining({
+        code: 'bad_response',
+        detail: 'PROHIBITED_CONTENT',
+        message: expect.stringContaining('请求被上游安全策略拦截：PROHIBITED_CONTENT'),
+      }),
+    )
+  })
+
+  it('parseStream 在 candidates 为空且存在 promptFeedback.blockReason / prompt_feedback.block_reason 时立即抛安全拦截错误（P1-12）', async () => {
+    const readWithCtx = async (chunks: string[]) => {
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+          controller.close()
+        },
+      })
+      const out = []
+      for await (const ev of gemini.parseStream(stream, { provider: 'gem', alias: 'g-stream' })) out.push(ev)
+      return out
+    }
+
+    await expect(
+      readWithCtx(['data: {"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"Blocked"}}\n\n']),
+    ).rejects.toMatchObject({
+      code: 'bad_response',
+      provider: 'gem',
+      alias: 'g-stream',
+      detail: 'SAFETY',
+      message: expect.stringContaining('请求被上游安全策略拦截：SAFETY'),
+    })
+
+    await expect(
+      readWithCtx(['data: {"candidates":[],"prompt_feedback":{"block_reason":"BLOCKLIST"}}\n\n']),
+    ).rejects.toMatchObject({
+      code: 'bad_response',
+      provider: 'gem',
+      alias: 'g-stream',
+      detail: 'BLOCKLIST',
+      message: expect.stringContaining('请求被上游安全策略拦截：BLOCKLIST'),
+    })
+  })
+
+  it('自定义 Accept 头覆盖基础 accept 而不产生重复值（P1-10）', () => {
+    const customTarget: Target = {
+      ...target,
+      provider: {
+        ...target.provider,
+        headers: { Accept: 'application/vnd.gem+json', 'X-Goog-Api-Key': 'override-attempt' },
+      },
+    }
+    const chatHeaders = new Headers(
+      gemini.buildChat(customTarget, { messages: [{ role: 'user', content: 'hi' }] }, false).init.headers,
+    )
+    expect(chatHeaders.get('accept')).toBe('application/vnd.gem+json')
+    expect(chatHeaders.get('x-goog-api-key')).toBe('g-key')
+
+    const listHeaders = new Headers(gemini.buildListModels(customTarget.provider).init.headers)
+    expect(listHeaders.get('accept')).toBe('application/vnd.gem+json')
+    expect(listHeaders.get('x-goog-api-key')).toBe('g-key')
   })
 })

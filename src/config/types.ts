@@ -1,12 +1,60 @@
 /** 配置与对外视图的类型。存储结构和页面提交结构都在这里，服务与页面共用。 */
 
-import type { Capability } from '../contract.js'
+import type { Capability, ModelKind } from '../contract.js'
 
 const PROTOCOL_IDS = ['openai', 'openai-responses', 'anthropic', 'gemini'] as const
 export type ProtocolId = typeof PROTOCOL_IDS[number]
 
 export function isProtocolId(value: unknown): value is ProtocolId {
   return PROTOCOL_IDS.some((protocol) => protocol === value)
+}
+
+export const MODEL_KINDS: readonly ModelKind[] = ['chat', 'image', 'image-edit', 'stt', 'tts'] as const
+
+export const MODEL_KIND_LABELS: Record<ModelKind, string> = {
+  chat: '对话',
+  image: '文生图',
+  'image-edit': '改图',
+  stt: '语音识别',
+  tts: '语音合成',
+}
+
+export function isModelKind(value: unknown): value is ModelKind {
+  return typeof value === 'string' && (MODEL_KINDS as readonly string[]).includes(value)
+}
+
+/** 缺省或老配置没有 kind 字段时，一律视为对话模型 'chat' */
+export function modelKindOf(model: { kind?: unknown } | undefined): ModelKind {
+  return model && isModelKind(model.kind) ? model.kind : 'chat'
+}
+
+export type DefaultModelField =
+  | 'default_model'
+  | 'default_image_model'
+  | 'default_image_edit_model'
+  | 'default_stt_model'
+  | 'default_tts_model'
+
+export function defaultFieldForKind(kind: ModelKind): DefaultModelField {
+  switch (kind) {
+    case 'image':
+      return 'default_image_model'
+    case 'image-edit':
+      return 'default_image_edit_model'
+    case 'stt':
+      return 'default_stt_model'
+    case 'tts':
+      return 'default_tts_model'
+    default:
+      return 'default_model'
+  }
+}
+
+export function defaultAliasForKind(
+  config: Partial<Record<DefaultModelField, string>>,
+  kind: ModelKind,
+): string {
+  return (config[defaultFieldForKind(kind)] ?? '').trim()
 }
 
 export interface ProviderConfig {
@@ -37,6 +85,8 @@ export interface ModelConfig {
   alias: string
   provider: string
   model: string
+  /** 任务类型；省略等同于 'chat'，保证老 KV 配置零迁移 */
+  kind?: ModelKind
   /** 默认请求输出上限；和模型自身上限 max_output_tokens 不是一回事 */
   max_tokens?: number
   temperature?: number
@@ -85,6 +135,21 @@ export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high'
 /** 面板显示顺序：从浅到深 */
 export const REASONING_EFFORTS: ReasoningEffort[] = ['minimal', 'low', 'medium', 'high']
 
+/** 桥接自可选依赖 workers-ai 插件的模型别名绑定 */
+export interface WorkersAIBinding {
+  /** 在 llm 里对外暴露的统一别名，全局唯一（不能与外部 models[].alias 冲突） */
+  alias: string
+  /** workers-ai 里的别名或完整 @cf/... / @hf/... 模型 ID */
+  target: string
+  /** 任务类型 */
+  kind: ModelKind
+  /** 面板显示用备注（可选） */
+  label?: string
+  /** 模型能力（chat 模型用于透传 vision/tools/json/reasoning 等） */
+  capabilities?: Capability[]
+  enabled: boolean
+}
+
 export interface StoredConfig {
   schema_version: 1
   /** 每次保存 +1，页面据此做乐观并发 */
@@ -92,6 +157,11 @@ export interface StoredConfig {
   providers: ProviderConfig[]
   models: ModelConfig[]
   default_model: string
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
+  workers_ai_models?: WorkersAIBinding[]
   request_timeout_ms: number
   max_retries: number
   updated_at: string
@@ -108,6 +178,11 @@ export interface PublicConfig {
   providers: PublicProvider[]
   models: ModelConfig[]
   default_model: string
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
+  workers_ai_models?: WorkersAIBinding[]
   request_timeout_ms: number
   max_retries: number
   updated_at: string
@@ -124,6 +199,11 @@ export interface PublicConfigInput {
   providers: PublicProviderInput[]
   models: ModelConfig[]
   default_model: string
+  default_image_model?: string
+  default_image_edit_model?: string
+  default_stt_model?: string
+  default_tts_model?: string
+  workers_ai_models?: WorkersAIBinding[]
   request_timeout_ms: number
   max_retries: number
 }
@@ -163,6 +243,12 @@ export const LIMITS = {
   stream_max_bytes: 8 * 1024 * 1024,
   /** 管理页拉上游模型列表的上限 */
   models_response_max_bytes: 2 * 1024 * 1024,
+  /** 多模态二进制输入/输出上限（与 workers-ai 对齐，适配 Workers 内存预算） */
+  media_max_bytes: 6 * 1024 * 1024,
+  /** 图像生成/改图 JSON 响应上限（包含 base64 图片载荷） */
+  media_json_max_bytes: 12 * 1024 * 1024,
+  /** 管理页多模态测试请求体上限（允许改图同时上传 <=6 MiB 原图与 <=6 MiB 遮罩图的 Base64 载荷） */
+  media_test_body_max_bytes: 17 * 1024 * 1024,
 } as const
 
 export const CAPABILITIES: Record<ProtocolId, Capability[]> = {

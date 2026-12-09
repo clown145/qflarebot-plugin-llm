@@ -1,6 +1,6 @@
 import type { Capability } from '../../src/contract.js'
 import type { ModelConfig, ProtocolId, ProtocolMeta, PublicConfigInput, PublicProviderInput } from '../../src/config/types.js'
-import { capabilitiesOf } from '../../src/config/types.js'
+import { MODEL_KINDS, MODEL_KIND_LABELS, capabilitiesOf, defaultFieldForKind, modelKindOf } from '../../src/config/types.js'
 import type { MetadataField, MetadataResolution, ModelCatalog } from '../../src/modelMetadata.js'
 import { resolveModelMetadata, withMetadata } from '../../src/modelMetadata.js'
 import { api, toast } from '../api.js'
@@ -17,7 +17,7 @@ import { rebaseProviderDraft, sameValue } from '../rebase.js'
 import { takeDroppedSecrets, updateConfig } from '../save.js'
 import { onSavedApplied, state } from '../state.js'
 import type { AppConfigDraft, ProviderDraft } from '../types.js'
-import { clone, toInput, uniqueAlias } from '../types.js'
+import { clone, toInput, uniqueAliasAcross } from '../types.js'
 
 const LABELS: Record<Capability, string> = {
   text: '文本',
@@ -484,6 +484,16 @@ async function ensureProviderSaved(): Promise<boolean> {
   return saveProvider({ silent: true })
 }
 
+function clearMatchingDefaults(config: AppConfigDraft, matches: (alias: string) => boolean): void {
+  if (config.default_model && matches(config.default_model)) config.default_model = ''
+  for (const kind of MODEL_KINDS) {
+    if (kind === 'chat') continue
+    const df = defaultFieldForKind(kind)
+    const current = config[df]
+    if (current && matches(current)) delete config[df]
+  }
+}
+
 async function removeProvider(): Promise<void> {
   const draft = service.draft
   if (!draft) return
@@ -507,7 +517,7 @@ async function removeProvider(): Promise<void> {
       config.providers = config.providers.filter((item) => item.id !== id)
       const removed = new Set(config.models.filter((item) => item.provider === id).map((item) => item.alias))
       config.models = config.models.filter((item) => item.provider !== id)
-      if (removed.has(config.default_model)) config.default_model = ''
+      clearMatchingDefaults(config, (alias) => removed.has(alias))
     },
     { success: '供应商已删除' },
   )
@@ -545,7 +555,7 @@ interface BuiltModel {
 
 function buildModel(provider: ProviderDraft, name: string, catalog: ModelCatalog | null, used: ModelConfig[]): BuiltModel {
   let model: ModelConfig = {
-    alias: uniqueAlias(used, aliasBase(name)),
+    alias: uniqueAliasAcross(used, state.config?.workers_ai_models, aliasBase(name)),
     provider: provider.id,
     model: name,
     enabled: true,
@@ -709,6 +719,11 @@ async function openAddModel(): Promise<void> {
   openModelDialog({ providerId: service.draft?.id, onSaved: () => refresh('models') })
 }
 
+function refreshModelsOrAliases(): void {
+  if (service.mode === 'aliases') rerenderView()
+  else refresh('models')
+}
+
 async function toggleModel(model: ModelConfig, next: boolean): Promise<void> {
   if (state.busy) return
   const ok = await updateConfig((config) => {
@@ -716,21 +731,23 @@ async function toggleModel(model: ModelConfig, next: boolean): Promise<void> {
     if (found) found.enabled = next
   })
   // 只改模型列表：局部重建面板即可，不必整块重绘
-  if (ok) refresh('models')
+  if (ok) refreshModelsOrAliases()
 }
 
 async function deleteModel(model: ModelConfig): Promise<void> {
-  const suffix = model.alias === state.config?.default_model ? ' 它也是当前默认模型。' : ''
+  const kind = modelKindOf(model)
+  const isDefault = state.config?.[defaultFieldForKind(kind)] === model.alias
+  const suffix = isDefault ? ` 它也是当前默认${kind === 'chat' ? '模型' : `${MODEL_KIND_LABELS[kind]}模型`}。` : ''
   const ok = await confirmDialog(`删除模型别名「${model.alias || '未命名'}」？${suffix}`, '删除')
   if (!ok) return
   const done = await updateConfig(
     (config) => {
       config.models = config.models.filter((item) => item.alias !== model.alias)
-      if (config.default_model === model.alias) config.default_model = ''
+      clearMatchingDefaults(config, (alias) => alias === model.alias)
     },
     { success: '模型已删除' },
   )
-  if (done) refresh('models')
+  if (done) refreshModelsOrAliases()
 }
 
 async function testModel(model: ModelConfig, button: HTMLButtonElement): Promise<void> {
@@ -753,14 +770,16 @@ async function testModel(model: ModelConfig, button: HTMLButtonElement): Promise
   }
 }
 
-async function setDefault(alias: string): Promise<void> {
+async function setDefault(model: ModelConfig): Promise<void> {
+  const kind = modelKindOf(model)
+  const df = defaultFieldForKind(kind)
   const ok = await updateConfig(
     (config) => {
-      config.default_model = alias
+      config[df] = model.alias
     },
-    { success: '默认模型已更新' },
+    { success: kind === 'chat' ? '默认模型已更新' : `默认${MODEL_KIND_LABELS[kind]}模型已更新` },
   )
-  if (ok) refresh('models')
+  if (ok) refreshModelsOrAliases()
 }
 
 function switchInput(checked: boolean, onChange: (next: boolean) => void, label: string): HTMLElement {
@@ -1328,7 +1347,8 @@ function buildProviderCard(): HTMLElement {
 function modelRow(model: ModelConfig): HTMLElement {
   const provider = state.config?.providers.find((item) => item.id === model.provider)
   const config = state.config
-  const isDefault = config?.default_model === model.alias
+  const kind = modelKindOf(model)
+  const isDefault = config?.[defaultFieldForKind(kind)] === model.alias
   const toggle = switchInput(model.enabled, (next) => void toggleModel(model, next), `启用模型 ${model.alias}`)
   const test = h('button', { class: 'qb-btn qb-btn--sm', text: '测试', type: 'button' })
   test.addEventListener('click', () => void testModel(model, test))
@@ -1345,16 +1365,17 @@ function modelRow(model: ModelConfig): HTMLElement {
       'div',
       { class: 'model-title' },
       h('span', { class: 'model-alias mono', text: model.alias || '—' }),
-      isDefault ? badge('默认', 'ok') : null,
+      kind !== 'chat' ? badge(MODEL_KIND_LABELS[kind], '') : null,
+      isDefault ? badge(kind === 'chat' ? '默认' : `默认${MODEL_KIND_LABELS[kind]}`, 'ok') : null,
       !model.enabled ? badge('已停用', '') : null,
     ),
     h(
       'div',
       { class: 'model-sub' },
       h('span', { class: 'mono small muted', text: model.model || '—' }),
-      h('span', { class: 'model-sep', text: '·' }),
-      contextBadge(model),
-      capabilityBadges(model, provider),
+      ...(kind === 'chat'
+        ? [h('span', { class: 'model-sep', text: '·' }), contextBadge(model), capabilityBadges(model, provider)]
+        : []),
     ),
   )
   main.addEventListener('click', () => openModelDialog({ model, providerId: model.provider, onSaved: () => refresh('models') }))
@@ -1543,7 +1564,7 @@ function renderAliases(container: HTMLElement): void {
       void toast('先到「按供应商」里添加供应商', 'warning')
       return
     }
-    openModelDialog({ providerId: config.providers[0]!.id, onSaved: () => refresh('models') })
+    openModelDialog({ providerId: config.providers[0]!.id, onSaved: () => refreshModelsOrAliases() })
   })
 
   const search = h('input', { type: 'search', value: service.aliasSearch, placeholder: '筛选别名、供应商或上游模型', aria: { label: '筛选全部别名' }, class: 'table-search' })
@@ -1555,7 +1576,8 @@ function renderAliases(container: HTMLElement): void {
     const models = config.models.filter((model) => {
       if (!keyword) return true
       const provider = config.providers.find((item) => item.id === model.provider)
-      return [model.alias, model.model, provider?.name, provider?.id]
+      const kindLabel = MODEL_KIND_LABELS[modelKindOf(model)]
+      return [model.alias, model.model, provider?.name, provider?.id, kindLabel]
         .filter((value): value is string => Boolean(value))
         .some((value) => value.toLowerCase().includes(keyword))
     })
@@ -1571,27 +1593,38 @@ function renderAliases(container: HTMLElement): void {
     }
     for (const model of models) {
       const provider = config.providers.find((item) => item.id === model.provider)
-      const isDefault = config.default_model === model.alias
+      const kind = modelKindOf(model)
+      const isDefault = config[defaultFieldForKind(kind)] === model.alias
       const toggle = switchInput(model.enabled, (next) => void toggleModel(model, next), `启用模型 ${model.alias}`)
       const test = h('button', { class: 'qb-btn qb-btn--sm', text: '测试', type: 'button' })
       test.addEventListener('click', () => void testModel(model, test))
       const edit = h('button', { class: 'qb-btn qb-btn--sm', text: '编辑', type: 'button' })
-      edit.addEventListener('click', () => openModelDialog({ model, providerId: model.provider, onSaved: () => refresh('models') }))
+      edit.addEventListener('click', () => openModelDialog({ model, providerId: model.provider, onSaved: () => refreshModelsOrAliases() }))
       const remove = h('button', { class: 'qb-btn qb-btn--danger qb-btn--sm', text: '删除', type: 'button' })
       remove.addEventListener('click', () => void deleteModel(model))
       const makeDefault = h('button', { class: 'qb-btn qb-btn--ghost qb-btn--sm', text: '设为默认', type: 'button' })
-      makeDefault.addEventListener('click', () => void setDefault(model.alias))
+      makeDefault.addEventListener('click', () => void setDefault(model))
 
       tbody.append(
         h(
           'tr',
           {},
-          h('td', {}, h('div', { class: 'model-title' }, h('span', { class: 'mono', text: model.alias || '—' }), !model.enabled ? badge('已停用', '') : null)),
-          h('td', {}, isDefault ? badge('默认', 'ok') : makeDefault),
+          h(
+            'td',
+            {},
+            h(
+              'div',
+              { class: 'model-title' },
+              h('span', { class: 'mono', text: model.alias || '—' }),
+              kind !== 'chat' ? badge(MODEL_KIND_LABELS[kind], '') : null,
+              !model.enabled ? badge('已停用', '') : null,
+            ),
+          ),
+          h('td', {}, isDefault ? badge(kind === 'chat' ? '默认' : `默认${MODEL_KIND_LABELS[kind]}`, 'ok') : makeDefault),
           h('td', {}, h('span', { text: provider?.name || model.provider || '—' }), provider && !provider.enabled ? badge('停用', 'warn') : null),
           h('td', {}, h('span', { class: 'mono small', text: model.model || '—' })),
-          h('td', {}, contextBadge(model)),
-          h('td', {}, capabilityBadges(model, provider)),
+          h('td', {}, kind === 'chat' ? contextBadge(model) : h('span', { class: 'subtle small', text: '—' })),
+          h('td', {}, kind === 'chat' ? capabilityBadges(model, provider) : badge(MODEL_KIND_LABELS[kind], '')),
           h('td', {}, toggle),
           h('td', {}, h('div', { class: 'row-actions' }, test, edit, remove)),
         ),

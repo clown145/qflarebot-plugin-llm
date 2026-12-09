@@ -3,33 +3,67 @@ import type {
   ChatRequest,
   ChatResult,
   FinishReason,
+  ImageEditRequest,
+  ImageGenRequest,
+  ImageGenResult,
   LLMService,
+  ListModelsOptions,
   ModelInfo,
+  ModelKind,
   PingResult,
   ReasoningSignature,
   ResolvedModel,
+  SpeakRequest,
+  SpeakResult,
   StreamEvent,
   ThoughtSignature,
   ToolCall,
+  TranscribeRequest,
+  TranscribeResult,
   Usage,
 } from './contract.js'
 import type { ModelConfig, ProviderConfig, StoredConfig } from './config/types.js'
-import { LIMITS } from './config/types.js'
-import { listModels as listConfiguredModels, resolveProvider, resolveTarget, toResolvedModel } from './config/resolve.js'
+import { LIMITS, modelKindOf } from './config/types.js'
+import {
+  listModels as listConfiguredModels,
+  resolveAnyTarget,
+  resolveProvider,
+  toResolvedModel,
+  type ResolvedTarget,
+} from './config/resolve.js'
 import { withDefaultModel } from './commands/switch.js'
-import { LLMError, errorFields, errorMessage, isAbortError } from './errors.js'
+import { LLMError, errorFields, errorMessage, isAbortError, withErrorAttribution } from './errors.js'
 import { mergeUsage } from './protocols/shared.js'
 import { adapterFor } from './protocols/registry.js'
+import {
+  executeExternalEditImage,
+  executeExternalGenerateImage,
+  executeExternalSpeak,
+  executeExternalTranscribe,
+  isImagenModel,
+} from './protocols/multimodal.js'
 import type { BuiltRequest, ParsedResponse, ProtocolAdapter } from './protocols/types.js'
 import { validateChatRequest } from './request.js'
 import { isMetadataHost } from './config/validate.js'
 import { mapHistoryToolNames, mapRequestToolNames, mapResultToolNames, toolNameMapFor, type ToolNameMap } from './toolNames.js'
 import { CONFIG_READ_FAILED, createConfigStore, type ConfigStore, type LoadedConfig } from './store.js'
 import { fetchJson, openStream, type TransportOptions } from './transport.js'
-import { fetchError, type UpstreamContext } from './upstream.js'
-import { urlSecrets } from './http.js'
+import { fetchError, secretList, type UpstreamContext } from './upstream.js'
+import { safeDetail, urlSecrets } from './http.js'
+import { normalizeImageDimensions } from './media.js'
 import { isRecord } from './json.js'
 import * as thinking from './protocols/thinking.js'
+import {
+  bridgeWorkersAIChat,
+  bridgeWorkersAIEditImage,
+  bridgeWorkersAIGenerateImage,
+  bridgeWorkersAIPing,
+  bridgeWorkersAISpeak,
+  bridgeWorkersAITranscribe,
+  synthesizeStreamEvents,
+  tryGetWorkersAI,
+  type WorkersAIService,
+} from './workersAiBridge.js'
 
 const streamEncoder = new TextEncoder()
 
@@ -37,18 +71,22 @@ export interface LLMOptions {
   store: ConfigStore
   logger: Logger
   fetch?: typeof fetch
+  /** 可选注入的 workers-ai 服务；省略时视为未安装 */
+  workersAi?: WorkersAIService | null
 }
 
 /**
- * 用插件的 KV 与 logger 构造服务实例。
+ * 用插件的 KV、logger 与可选的 workers-ai 依赖构造服务实例。
  *
  * 命令层、路由层和 `services` 工厂共用这一处，不要再写成 `ctx.service<LLM>('llm')`：
- * 本插件没有（也不该）在 `depends` 里声明自己提供的服务，框架的 `ctx.service()`
- * 对未声明的服务是**硬拒绝**（`插件 llm 没有在 depends 中声明服务 llm`），
- * 命令在真实运行时 100% 不可用，而单测里手工注入 services 会把这个问题完全盖住。
+ * 本插件只在 `depends` 里声明了可选的 `workers-ai`，没有（也不该）声明自己提供的 `llm` 服务；
+ * `tryGetWorkersAI` 会捕获可选依赖未安装/未启用时的抛错，确保主链路始终不受影响。
  */
-export function createLLM(ctx: Pick<PluginContext, 'kv' | 'logger'>): LLM {
-  return new LLM({ store: createConfigStore(ctx), logger: ctx.logger })
+export function createLLM(
+  ctx: Pick<PluginContext, 'kv' | 'logger'> & { service?: PluginContext['service'] },
+): LLM {
+  const { service: workersAi } = tryGetWorkersAI(ctx)
+  return new LLM({ store: createConfigStore(ctx), logger: ctx.logger, workersAi })
 }
 
 interface Prepared {
@@ -69,29 +107,76 @@ export class LLM implements LLMService {
   private readonly store: ConfigStore
   private readonly logger: Logger
   private readonly fetchImpl: typeof fetch
+  private readonly workersAi: WorkersAIService | null
   private configPromise?: Promise<LoadedConfig>
+  private workersAiReadyPromise?: Promise<boolean>
 
   constructor(options: LLMOptions) {
     this.store = options.store
     this.logger = options.logger
     this.fetchImpl = options.fetch ?? globalThis.fetch
+    this.workersAi = options.workersAi ?? null
   }
 
-  async listModels(): Promise<ModelInfo[]> {
+  async listModels(opts?: ListModelsOptions): Promise<ModelInfo[]> {
     const loaded = await this.load()
     if (loaded.readFailed) throw new LLMError('config', CONFIG_READ_FAILED)
     // 配置损坏时和 chat/resolve 保持一致：抛 config，而不是让调用方以为「没有模型」
     if (loaded.corrupt) throw new LLMError('config', '配置损坏；请打开面板的「LLM 接口」页面重新保存')
-    return listConfiguredModels(loaded.config)
+    const hasBindings = Boolean(loaded.config.workers_ai_models?.some((item) => item.enabled))
+    const includeWorkersAI = hasBindings ? await this.isWorkersAIReady() : false
+    return listConfiguredModels(loaded.config, { ...opts, includeWorkersAI })
   }
 
-  async resolve(alias?: string): Promise<ResolvedModel> {
-    return toResolvedModel(resolveTarget(await this.requireConfig(), alias))
+  async resolve(alias?: string, opts?: { kind?: ModelKind }): Promise<ResolvedModel> {
+    const target = resolveAnyTarget(await this.requireConfig(), alias, opts)
+    if (target.source === 'workers-ai') {
+      this.requireWorkersAI(target.binding.alias)
+      if (!(await this.isWorkersAIReady())) {
+        throw new LLMError(
+          'config',
+          `模型别名 ${target.binding.alias} 依赖 workers-ai 插件，但 workers-ai 当前未就绪（请检查是否已启用并绑定 AI）`,
+          { alias: target.binding.alias, provider: 'workers-ai' },
+        )
+      }
+    }
+    return toResolvedModel(target)
   }
 
   async chat(request: ChatRequest): Promise<ChatResult> {
-    const prepared = await this.prepare(request)
+    validateChatRequest(request)
+    const config = await this.requireConfig()
+    const resolved = resolveAnyTarget(config, request.model, { kind: 'chat' })
     const startedAt = Date.now()
+
+    if (resolved.source === 'workers-ai') {
+      const workersAi = this.requireWorkersAI(resolved.binding.alias)
+      const timeoutMs = this.resolveTimeout(request.timeout_ms, undefined, config.request_timeout_ms)
+      try {
+        const result = await bridgeWorkersAIChat(workersAi, resolved.binding, request, timeoutMs)
+        this.logger.info('llm.chat', {
+          provider: result.provider,
+          alias: result.alias,
+          model: result.model,
+          ms: result.latency_ms,
+          ...(result.finish_reason ? { finish: result.finish_reason } : {}),
+          ...(result.usage?.input_tokens !== undefined ? { input_tokens: result.usage.input_tokens } : {}),
+          ...(result.usage?.output_tokens !== undefined ? { output_tokens: result.usage.output_tokens } : {}),
+        })
+        return result
+      } catch (err) {
+        this.logger.warn('llm.chat', {
+          provider: 'workers-ai',
+          alias: resolved.binding.alias,
+          model: resolved.binding.target,
+          ms: Date.now() - startedAt,
+          ...errorFields(err),
+        })
+        throw err
+      }
+    }
+
+    const prepared = this.prepareExternal(config, resolved, request)
     const built = this.build(prepared, false)
 
     let json: unknown
@@ -106,12 +191,13 @@ export class LLM implements LLMService {
     try {
       parsed = prepared.adapter.parseResponse(json, this.upstreamContext(prepared))
     } catch (err) {
-      const upstream = err instanceof LLMError
-      const error = new LLMError(upstream ? err.code : 'bad_response', upstream ? err.message : `解析上游响应失败：${errorMessage(err)}`, {
-        provider: prepared.provider.id,
-        alias: prepared.model.alias,
-        cause: err,
-      })
+      const error = err instanceof LLMError
+        ? withErrorAttribution(err, prepared.provider.id, prepared.model.alias)
+        : new LLMError('bad_response', `解析上游响应失败：${safeDetail(errorMessage(err), secretList(this.upstreamContext(prepared)), 200)}`, {
+            provider: prepared.provider.id,
+            alias: prepared.model.alias,
+            cause: err,
+          })
       this.logError('llm.chat', prepared, startedAt, error)
       throw error
     }
@@ -131,8 +217,39 @@ export class LLM implements LLMService {
   }
 
   async *stream(request: ChatRequest): AsyncGenerator<StreamEvent> {
-    const prepared = await this.prepare(request)
+    validateChatRequest(request)
+    const config = await this.requireConfig()
+    const resolved = resolveAnyTarget(config, request.model, { kind: 'chat' })
     const startedAt = Date.now()
+
+    if (resolved.source === 'workers-ai') {
+      const workersAi = this.requireWorkersAI(resolved.binding.alias)
+      const timeoutMs = this.resolveTimeout(request.timeout_ms, undefined, config.request_timeout_ms)
+      let result: ChatResult
+      try {
+        result = await bridgeWorkersAIChat(workersAi, resolved.binding, request, timeoutMs)
+      } catch (err) {
+        this.logger.warn('llm.stream', {
+          provider: 'workers-ai',
+          alias: resolved.binding.alias,
+          model: resolved.binding.target,
+          ms: Date.now() - startedAt,
+          ...errorFields(err),
+        })
+        throw err
+      }
+      this.logger.info('llm.stream', {
+        provider: result.provider,
+        alias: result.alias,
+        model: result.model,
+        ms: result.latency_ms,
+        synthesized: true,
+      })
+      yield* synthesizeStreamEvents(result)
+      return
+    }
+
+    const prepared = this.prepareExternal(config, resolved, request)
     const built = this.build(prepared, true)
 
     let opened: Awaited<ReturnType<typeof openStream>>
@@ -180,16 +297,8 @@ export class LLM implements LLMService {
     }
 
     try {
-      // 把凭据传给适配器：流内 error 事件的 message 需要脱敏。
-      // 自定义请求头里可能放凭据（如 Azure 的 api-key），base_url 的查询串也可能带 key；
-      // 与非流式路径的 upstreamContext 同标准（见 private upstreamContext）
-      const headerSecrets = Object.values(prepared.provider.headers ?? {})
-        .filter((value): value is string => typeof value === 'string' && value.length > 0)
-      const streamSecrets = [...headerSecrets, ...urlSecrets(prepared.provider.base_url)]
-      for await (const event of prepared.adapter.parseStream(body, {
-        ...(prepared.provider.api_key ? { apiKey: prepared.provider.api_key } : {}),
-        ...(streamSecrets.length ? { secrets: streamSecrets } : {}),
-      })) {
+      // 把完整上游上下文传给适配器：流内 error / 安全拦截事件需要脱敏与归因
+      for await (const event of prepared.adapter.parseStream(body, this.upstreamContext(prepared))) {
         if (event.type === 'text_delta') {
           count(event.text)
           text += event.text
@@ -262,23 +371,22 @@ export class LLM implements LLMService {
       }
     } catch (err) {
       let error: LLMError
-      if (err instanceof LLMError) {
-        error = err.provider && err.alias
-          ? err
-          : new LLMError(err.code, err.message, {
-              provider: err.provider ?? prepared.provider.id,
-              alias: err.alias ?? prepared.model.alias,
-              ...(err.status !== undefined ? { status: err.status } : {}),
-              ...(err.detail ? { detail: err.detail } : {}),
-            })
+      if (handle.timedOut() || handle.parentAborted()) {
+        error = fetchError(err, this.upstreamContext(prepared), handle.timedOut(), handle.parentAborted())
+      } else if (err instanceof LLMError) {
+        error = withErrorAttribution(err, prepared.provider.id, prepared.model.alias)
       } else if (isAbortError(err)) {
         error = fetchError(err, this.upstreamContext(prepared), handle.timedOut(), handle.parentAborted())
       } else {
-        error = new LLMError('bad_response', `读取上游流失败：${errorMessage(err)}`, {
-          provider: prepared.provider.id,
-          alias: prepared.model.alias,
-          cause: err,
-        })
+        error = new LLMError(
+          'bad_response',
+          `读取上游流失败：${safeDetail(errorMessage(err), secretList(this.upstreamContext(prepared)), 200)}`,
+          {
+            provider: prepared.provider.id,
+            alias: prepared.model.alias,
+            cause: err,
+          },
+        )
       }
       this.logError('llm.stream', prepared, startedAt, error)
       throw error
@@ -318,23 +426,354 @@ export class LLM implements LLMService {
     yield { type: 'done', result }
   }
 
+  async generateImage(request: ImageGenRequest): Promise<ImageGenResult> {
+    if (!request || typeof request.prompt !== 'string' || !request.prompt.trim()) {
+      throw new LLMError('bad_request', 'prompt 不能为空')
+    }
+    if (request.n !== undefined && (!Number.isInteger(request.n) || request.n < 1 || request.n > 4)) {
+      throw new LLMError('bad_request', 'n 必须是 1–4 之间的整数')
+    }
+    normalizeImageDimensions(request)
+    const config = await this.requireConfig()
+    const resolved = resolveAnyTarget(config, request.model, { kind: 'image' })
+    const startedAt = Date.now()
+
+    if (resolved.source === 'workers-ai') {
+      const workersAi = this.requireWorkersAI(resolved.binding.alias)
+      const timeoutMs = this.resolveTimeout(request.timeout_ms, undefined, config.request_timeout_ms)
+      try {
+        const result = await bridgeWorkersAIGenerateImage(workersAi, resolved.binding, request, timeoutMs)
+        this.logger.info('llm.generateImage', {
+          provider: result.provider,
+          alias: result.alias,
+          model: result.model,
+          ms: result.latency_ms,
+          bytes: result.byteSize,
+        })
+        return result
+      } catch (err) {
+        this.logger.warn('llm.generateImage', {
+          provider: 'workers-ai',
+          alias: resolved.binding.alias,
+          model: resolved.binding.target,
+          ms: Date.now() - startedAt,
+          ...errorFields(err),
+        })
+        throw err
+      }
+    }
+
+    assertNotMetadataHost(resolved.provider.base_url, resolved.provider.id, resolved.model.alias)
+    const transport = this.externalTransport(config, resolved, request.timeout_ms, request.signal)
+    try {
+      const result = await executeExternalGenerateImage(resolved, request, transport, startedAt)
+      this.logger.info('llm.generateImage', {
+        provider: result.provider,
+        alias: result.alias,
+        model: result.model,
+        ms: result.latency_ms,
+        count: result.images.length,
+        bytes: result.byteSize,
+      })
+      return result
+    } catch (err) {
+      const error = this.normalizeExternalError(err, transport.context)
+      this.logger.warn('llm.generateImage', {
+        provider: resolved.provider.id,
+        alias: resolved.model.alias,
+        model: resolved.model.model,
+        ms: Date.now() - startedAt,
+        ...errorFields(error),
+      })
+      throw error
+    }
+  }
+
+  async editImage(request: ImageEditRequest): Promise<ImageGenResult> {
+    if (!request || typeof request.prompt !== 'string' || !request.prompt.trim()) {
+      throw new LLMError('bad_request', 'prompt 不能为空')
+    }
+    if (request.image === undefined || request.image === null) {
+      throw new LLMError('bad_request', 'image 不能为空')
+    }
+    if (request.n !== undefined && (!Number.isInteger(request.n) || request.n < 1 || request.n > 4)) {
+      throw new LLMError('bad_request', 'n 必须是 1–4 之间的整数')
+    }
+    normalizeImageDimensions(request)
+    const config = await this.requireConfig()
+    const resolved = resolveAnyTarget(config, request.model, { kind: 'image-edit' })
+    const startedAt = Date.now()
+
+    if (resolved.source === 'workers-ai') {
+      const workersAi = this.requireWorkersAI(resolved.binding.alias)
+      const timeoutMs = this.resolveTimeout(request.timeout_ms, undefined, config.request_timeout_ms)
+      try {
+        const result = await bridgeWorkersAIEditImage(workersAi, resolved.binding, request, timeoutMs)
+        this.logger.info('llm.editImage', {
+          provider: result.provider,
+          alias: result.alias,
+          model: result.model,
+          ms: result.latency_ms,
+          bytes: result.byteSize,
+        })
+        return result
+      } catch (err) {
+        this.logger.warn('llm.editImage', {
+          provider: 'workers-ai',
+          alias: resolved.binding.alias,
+          model: resolved.binding.target,
+          ms: Date.now() - startedAt,
+          ...errorFields(err),
+        })
+        throw err
+      }
+    }
+
+    assertNotMetadataHost(resolved.provider.base_url, resolved.provider.id, resolved.model.alias)
+    const transport = this.externalTransport(config, resolved, request.timeout_ms, request.signal)
+    try {
+      const result = await executeExternalEditImage(resolved, request, transport, startedAt)
+      this.logger.info('llm.editImage', {
+        provider: result.provider,
+        alias: result.alias,
+        model: result.model,
+        ms: result.latency_ms,
+        count: result.images.length,
+        bytes: result.byteSize,
+      })
+      return result
+    } catch (err) {
+      const error = this.normalizeExternalError(err, transport.context)
+      this.logger.warn('llm.editImage', {
+        provider: resolved.provider.id,
+        alias: resolved.model.alias,
+        model: resolved.model.model,
+        ms: Date.now() - startedAt,
+        ...errorFields(error),
+      })
+      throw error
+    }
+  }
+
+  async transcribe(request: TranscribeRequest): Promise<TranscribeResult> {
+    if (!request || request.audio === undefined || request.audio === null) {
+      throw new LLMError('bad_request', 'audio 不能为空')
+    }
+    const config = await this.requireConfig()
+    const resolved = resolveAnyTarget(config, request.model, { kind: 'stt' })
+    const startedAt = Date.now()
+
+    if (resolved.source === 'workers-ai') {
+      const workersAi = this.requireWorkersAI(resolved.binding.alias)
+      const timeoutMs = this.resolveTimeout(request.timeout_ms, undefined, config.request_timeout_ms)
+      try {
+        const result = await bridgeWorkersAITranscribe(workersAi, resolved.binding, request, timeoutMs)
+        this.logger.info('llm.transcribe', {
+          provider: result.provider,
+          alias: result.alias,
+          model: result.model,
+          ms: result.latency_ms,
+        })
+        return result
+      } catch (err) {
+        this.logger.warn('llm.transcribe', {
+          provider: 'workers-ai',
+          alias: resolved.binding.alias,
+          model: resolved.binding.target,
+          ms: Date.now() - startedAt,
+          ...errorFields(err),
+        })
+        throw err
+      }
+    }
+
+    assertNotMetadataHost(resolved.provider.base_url, resolved.provider.id, resolved.model.alias)
+    const transport = this.externalTransport(config, resolved, request.timeout_ms, request.signal)
+    try {
+      const result = await executeExternalTranscribe(resolved, request, transport, startedAt)
+      this.logger.info('llm.transcribe', {
+        provider: result.provider,
+        alias: result.alias,
+        model: result.model,
+        ms: result.latency_ms,
+      })
+      return result
+    } catch (err) {
+      const error = this.normalizeExternalError(err, transport.context)
+      this.logger.warn('llm.transcribe', {
+        provider: resolved.provider.id,
+        alias: resolved.model.alias,
+        model: resolved.model.model,
+        ms: Date.now() - startedAt,
+        ...errorFields(error),
+      })
+      throw error
+    }
+  }
+
+  async speak(request: SpeakRequest): Promise<SpeakResult> {
+    if (!request || typeof request.text !== 'string' || !request.text.trim()) {
+      throw new LLMError('bad_request', 'text 不能为空')
+    }
+    if (request.speed !== undefined && (!Number.isFinite(request.speed) || request.speed < 0.25 || request.speed > 4)) {
+      throw new LLMError('bad_request', 'speed 应在 0.25–4.0 之间')
+    }
+    const config = await this.requireConfig()
+    const resolved = resolveAnyTarget(config, request.model, { kind: 'tts' })
+    const startedAt = Date.now()
+
+    if (resolved.source === 'workers-ai') {
+      const workersAi = this.requireWorkersAI(resolved.binding.alias)
+      const timeoutMs = this.resolveTimeout(request.timeout_ms, undefined, config.request_timeout_ms)
+      try {
+        const result = await bridgeWorkersAISpeak(workersAi, resolved.binding, request, timeoutMs)
+        this.logger.info('llm.speak', {
+          provider: result.provider,
+          alias: result.alias,
+          model: result.model,
+          ms: result.latency_ms,
+          bytes: result.byteSize,
+        })
+        return result
+      } catch (err) {
+        this.logger.warn('llm.speak', {
+          provider: 'workers-ai',
+          alias: resolved.binding.alias,
+          model: resolved.binding.target,
+          ms: Date.now() - startedAt,
+          ...errorFields(err),
+        })
+        throw err
+      }
+    }
+
+    assertNotMetadataHost(resolved.provider.base_url, resolved.provider.id, resolved.model.alias)
+    const transport = this.externalTransport(config, resolved, request.timeout_ms, request.signal)
+    try {
+      const result = await executeExternalSpeak(resolved, request, transport, startedAt)
+      this.logger.info('llm.speak', {
+        provider: result.provider,
+        alias: result.alias,
+        model: result.model,
+        ms: result.latency_ms,
+        bytes: result.byteSize,
+      })
+      return result
+    } catch (err) {
+      const error = this.normalizeExternalError(err, transport.context)
+      this.logger.warn('llm.speak', {
+        provider: resolved.provider.id,
+        alias: resolved.model.alias,
+        model: resolved.model.model,
+        ms: Date.now() - startedAt,
+        ...errorFields(error),
+      })
+      throw error
+    }
+  }
+
   async ping(options: { alias?: string; provider?: string } = {}): Promise<PingResult> {
     let alias = options.alias?.trim() ?? ''
     let providerId = options.provider?.trim() ?? ''
+    let secrets: Array<string | undefined> = []
     try {
       const config = await this.requireConfig()
-      if (!alias && providerId) {
+      if (!alias && providerId === 'workers-ai') {
+        const enabledBindings = (config.workers_ai_models ?? []).filter((item) => item.enabled)
+        const defaultWaiChat = config.default_model
+          ? enabledBindings.find((item) => item.alias === config.default_model && modelKindOf(item) === 'chat')
+          : undefined
+        const picked =
+          defaultWaiChat ??
+          enabledBindings.find((item) => modelKindOf(item) === 'chat') ??
+          enabledBindings[0]
+        if (!picked) {
+          return {
+            ok: false,
+            latency_ms: 0,
+            provider: 'workers-ai',
+            error: '还没有启用的 Workers AI 模型别名',
+          }
+        }
+        alias = picked.alias
+      } else if (!alias && providerId) {
         alias = resolveProvider(config, providerId).model.alias
       } else if (!alias) {
         alias = config.default_model
       }
       if (!alias) return { ok: false, latency_ms: 0, ...(providerId ? { provider: providerId } : {}), error: '没有可测试的模型别名' }
 
-      const target = resolveTarget(config, alias)
+      const target = resolveAnyTarget(config, alias)
+      if (target.source === 'workers-ai') {
+        providerId = 'workers-ai'
+        const workersAi = this.requireWorkersAI(target.binding.alias)
+        return await bridgeWorkersAIPing(workersAi, target.binding)
+      }
+
       providerId = target.provider.id
+      const headerSecrets = Object.values(target.provider.headers ?? {}).filter(
+        (v): v is string => typeof v === 'string' && v.length > 0,
+      )
+      secrets = [target.provider.api_key, ...headerSecrets, ...urlSecrets(target.provider.base_url)]
       const configured = target.provider.timeout_ms ?? config.request_timeout_ms
       // 健康检查只需要极小的一次往返；上限再收一档，别让它吃掉事件预算
       const timeout = Math.min(configured, 10000)
+      const kind = modelKindOf(target.model)
+
+      if (kind === 'tts') {
+        const res = await this.speak({ model: alias, text: 'ping', timeout_ms: timeout })
+        return {
+          ok: true,
+          latency_ms: res.latency_ms,
+          alias,
+          provider: res.provider,
+          model: res.model,
+          text: `语音合成正常（${res.contentType}，${res.byteSize} B）`,
+        }
+      }
+      if (kind === 'image') {
+        const res = await this.generateImage({
+          model: alias,
+          prompt: 'a tiny blue dot on a white background',
+          timeout_ms: Math.min(configured, LIMITS.call_timeout_max),
+        })
+        return {
+          ok: true,
+          latency_ms: res.latency_ms,
+          alias,
+          provider: res.provider,
+          model: res.model,
+          text: `文生图正常（${res.contentType}，${res.byteSize} B）`,
+        }
+      }
+      if (kind === 'image-edit' || kind === 'stt') {
+        assertNotMetadataHost(target.provider.base_url, target.provider.id, alias)
+        if (target.provider.protocol === 'anthropic') {
+          throw new LLMError('unsupported', 'Anthropic 协议不支持该多模态能力', { provider: providerId, alias })
+        }
+        if (target.provider.protocol === 'gemini' && kind === 'stt') {
+          throw new LLMError('unsupported', 'Google Gemini 协议不支持语音识别接口', { provider: providerId, alias })
+        }
+        if (target.provider.protocol === 'gemini' && kind === 'image-edit' && isImagenModel(target.model.model)) {
+          return {
+            ok: false,
+            latency_ms: 0,
+            alias,
+            provider: target.provider.id,
+            model: target.model.model,
+            error: 'Imagen 仅支持文生图，不支持改图',
+          }
+        }
+        return {
+          ok: true,
+          latency_ms: 0,
+          alias,
+          provider: target.provider.id,
+          model: target.model.model,
+          text: '配置有效；该类型需要在多模态测试区上传图片或音频进行真实调用',
+        }
+      }
+
       // **ping 的极小请求体也要服从思考字段的硬约束。**
       //
       // 过去这里硬编码 `max_tokens: 16` + `temperature: 0`：
@@ -384,7 +823,7 @@ export class LLM implements LLMService {
         ...(alias ? { alias } : {}),
         // 只有解析出供应商时才带上；早期错误（配置读失败）没有供应商
         ...(providerId ? { provider: providerId } : {}),
-        error: errorMessage(err),
+        error: safeDetail(errorMessage(err), secrets, 400),
       }
     }
   }
@@ -392,52 +831,91 @@ export class LLM implements LLMService {
   /**
    * 当前默认模型的别名。
    *
-   * 单独一个方法而不是让调用方去读配置：`default_model` 可能在配置里为空
-   * （还没设置过），那时 `resolveTarget` 会退回「第一个可用模型」。
-   * 命令层要显示「当前用的是哪个」，必须和 `chat()` 的实际行为一致，
-   * 所以这里复用同样的解析逻辑。
+   * 仅返回配置里显式设置的 `default_model`（未设置时为空串），与 `resolveAnyTarget`
+   * 行为一致；不退回 `models[0]`，避免 `/llm` 误标首个模型为激活或让 `/llm use 1` 误判 noop。
    */
   async currentModel(): Promise<string> {
     const config = await this.requireConfig()
-    const models = listConfiguredModels(config)
-    if (models.length === 0) return ''
-    // 显式配了就用它；没配就是调用时会被选中的那个（第一个可用模型）
-    return config.default_model || models[0]!.alias
+    return config.default_model.trim()
   }
 
-  /**
-   * 切换默认模型。
-   *
-   * 只改 `default_model`，不动供应商与模型列表。
-   *
-   * **写前必须用 compareAndWrite 而不是「读-改-写」。**
-   *
-   * 命令（`/llm use`）与面板是两个独立的写者：命令先 `listModels()` 读到 version 7，
-   * 面板此时保存了一次（version 8，可能刚加了一个模型），命令再 `write()` 就把它
-   * 整份覆盖掉——用户会看到「面板上刚加的模型被吃了」。
-   * `compareAndWrite` 在写前再读一次版本，不一致就报可读错误，让用户重试。
-   *
-   * **写后必须清掉配置缓存**：`load()` 用 `configPromise` 缓存了一次读，
-   * 不清的话本次请求后续的 `chat()` 还会用旧配置 —— 用户切了模型却感觉没生效。
-   */
   async setDefaultModel(alias: string): Promise<void> {
     const config = await this.requireConfig()
-    const models = listConfiguredModels(config)
+    const models = await this.listModels({ kind: 'chat' })
     if (!models.some((model) => model.alias === alias)) {
       throw new LLMError('config', `没有名为 ${alias} 的可用模型`)
     }
 
     const next = withDefaultModel(config, alias)
-    // store 的 compareAndWrite 在「写前再读一次」发现版本变了时返回 conflict；
-    // 测试替身/老 store 没有实现时退回直接写（read 与 write 都保证存在）
     const outcome = this.store.compareAndWrite
       ? await this.store.compareAndWrite(next, config.version)
       : (await this.store.write(next), 'written' as const)
-    // 无论成功失败都让缓存失效：冲突后也要读到最新配置，否则用户的重试会再冲突一次
     this.configPromise = undefined
     if (outcome === 'read-failed') throw new LLMError('config', CONFIG_READ_FAILED)
     if (outcome === 'conflict') {
       throw new LLMError('config', '配置刚被别处修改，请重试 /llm use（面板刷新后再试更稳妥）')
+    }
+  }
+
+  private async isWorkersAIReady(): Promise<boolean> {
+    if (!this.workersAi) return false
+    this.workersAiReadyPromise ??= this.workersAi
+      .status()
+      .then((status) => Boolean(status.bound && status.enabled))
+      .catch(() => false)
+    return this.workersAiReadyPromise
+  }
+
+  private requireWorkersAI(alias: string): WorkersAIService {
+    if (!this.workersAi) {
+      throw new LLMError(
+        'config',
+        `模型别名 ${alias} 依赖 workers-ai 插件，但当前未安装或未启用 workers-ai`,
+        { alias, provider: 'workers-ai' },
+      )
+    }
+    return this.workersAi
+  }
+
+  private resolveTimeout(reqTimeout: number | undefined, providerTimeout: number | undefined, configTimeout: number): number {
+    const configured = reqTimeout ?? providerTimeout ?? configTimeout
+    return Math.min(
+      Math.max(Number.isFinite(configured) ? configured : 15000, LIMITS.timeout_min),
+      LIMITS.call_timeout_max,
+    )
+  }
+
+  private resolveRetries(configRetries: number): number {
+    const retries = Number.isFinite(configRetries) ? configRetries : 1
+    return Math.min(Math.max(Math.trunc(retries), 0), LIMITS.max_retries)
+  }
+
+  private externalTransport(
+    config: StoredConfig,
+    target: ResolvedTarget,
+    reqTimeout: number | undefined,
+    signal: AbortSignal | undefined,
+  ): TransportOptions {
+    const timeoutMs = this.resolveTimeout(reqTimeout, target.provider.timeout_ms, config.request_timeout_ms)
+    const maxRetries = this.resolveRetries(config.max_retries)
+    const headerSecrets = Object.entries(target.provider.headers ?? {})
+      .map(([, value]) => value)
+      .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    const secrets = [...headerSecrets, ...urlSecrets(target.provider.base_url)]
+    const context: UpstreamContext = {
+      provider: target.provider.id,
+      alias: target.model.alias,
+      timeoutMs,
+      ...(target.provider.api_key ? { apiKey: target.provider.api_key } : {}),
+      ...(secrets.length ? { secrets } : {}),
+    }
+    return {
+      fetch: this.fetchImpl,
+      logger: this.logger,
+      context,
+      timeoutMs,
+      maxRetries,
+      ...(signal ? { signal } : {}),
     }
   }
 
@@ -455,10 +933,7 @@ export class LLM implements LLMService {
     return loaded.config
   }
 
-  private async prepare(request: ChatRequest): Promise<Prepared> {
-    validateChatRequest(request)
-    const config = await this.requireConfig()
-    const target = resolveTarget(config, request.model)
+  private prepareExternal(config: StoredConfig, target: ResolvedTarget, request: ChatRequest): Prepared {
     const adapter = adapterFor(target.provider.protocol)
 
     if (request.tools?.length && !adapter.capabilities.includes('tools')) {
@@ -474,14 +949,8 @@ export class LLM implements LLMService {
       })
     }
 
-    const configured = request.timeout_ms ?? target.provider.timeout_ms ?? config.request_timeout_ms
-    // 单次调用压到 call_timeout_max：一次事件所有插件合计 30 秒，28 秒会把预算吃光
-    const timeoutMs = Math.min(
-      Math.max(Number.isFinite(configured) ? configured : 15000, LIMITS.timeout_min),
-      LIMITS.call_timeout_max,
-    )
-    const retries = Number.isFinite(config.max_retries) ? config.max_retries : 1
-    const maxRetries = Math.min(Math.max(Math.trunc(retries), 0), LIMITS.max_retries)
+    const timeoutMs = this.resolveTimeout(request.timeout_ms, target.provider.timeout_ms, config.request_timeout_ms)
+    const maxRetries = this.resolveRetries(config.max_retries)
 
     const effective: ChatRequest = { ...request, model: target.model.alias }
     const temperature = target.model.temperature
@@ -492,15 +961,10 @@ export class LLM implements LLMService {
     if (effective.max_tokens === undefined && maxTokens !== undefined && Number.isInteger(maxTokens) && maxTokens > 0) {
       effective.max_tokens = maxTokens
     }
-    // 思考等级：请求显式传的优先，否则用模型配置里的默认值。
-    // 与 temperature / max_tokens 同一套「模型默认值」语义。
     if (effective.reasoning_effort === undefined && target.model.reasoning_effort !== undefined) {
       effective.reasoning_effort = target.model.reasoning_effort
     }
 
-    // 工具名合法化：插件用 `time.now` 这种可读名字，而上游只收 `[a-zA-Z0-9_-]`
-    // （OpenAI 兼容含 DeepSeek 会直接 400）。映射按本次请求出现的名字建立，
-    // 覆盖要发的工具与历史里出现过的调用名（后者用于多轮回填）。
     const toolNames = toolNameMapFor(effective, target.provider.protocol)
 
     return {
@@ -541,6 +1005,17 @@ export class LLM implements LLMService {
     }
   }
 
+  private normalizeExternalError(err: unknown, ctx: UpstreamContext): LLMError {
+    if (err instanceof LLMError) {
+      return withErrorAttribution(err, ctx.provider, ctx.alias)
+    }
+    return new LLMError(
+      'upstream',
+      safeDetail(errorMessage(err), secretList(ctx), 200) || '调用失败',
+      { provider: ctx.provider, alias: ctx.alias, cause: err },
+    )
+  }
+
   private build(prepared: Prepared, stream: boolean): BuiltRequest {
     try {
       // 发出去之前再过一道元数据地址检查。
@@ -548,7 +1023,7 @@ export class LLM implements LLMService {
       // 保存时已经校验过（`checkBaseUrl`），这里是纵深防御：配置可能来自导入、
       // 手工改 KV、或未来某条绕过校验的新路径。元数据地址能拿到实例凭证，
       // 值得在真正发请求前再拦一次——**即使这个供应商开着 allow_http**。
-      assertNotMetadataHost(prepared.provider.base_url, prepared.provider.id)
+      assertNotMetadataHost(prepared.provider.base_url, prepared.provider.id, prepared.model.alias)
       // 发出去的名字必须是 wire 名：tools 列表、tool_choice、以及历史里回填的 tool_calls。
       // 三者都用同一个映射，保证「这一轮发的名字」与「上一轮回填的名字」对得上。
       const wireRequest = mapHistoryToolNames(mapRequestToolNames(prepared.request, prepared.toolNames), prepared.toolNames)
@@ -557,12 +1032,16 @@ export class LLM implements LLMService {
         warn: (message, data) => this.logger.warn('llm.request', { message, ...(isRecord(data) ? data : { data }) }),
       })
     } catch (err) {
-      if (err instanceof LLMError) throw err
-      throw new LLMError('bad_request', `构造上游请求失败：${errorMessage(err)}`, {
-        provider: prepared.provider.id,
-        alias: prepared.model.alias,
-        cause: err,
-      })
+      if (err instanceof LLMError) throw withErrorAttribution(err, prepared.provider.id, prepared.model.alias)
+      throw new LLMError(
+        'bad_request',
+        `构造上游请求失败：${safeDetail(errorMessage(err), secretList(this.upstreamContext(prepared)), 200)}`,
+        {
+          provider: prepared.provider.id,
+          alias: prepared.model.alias,
+          cause: err,
+        },
+      )
     }
   }
 
@@ -618,7 +1097,7 @@ export class LLM implements LLMService {
  * 这里再判一次，避免任何一条路径把请求送到云元数据服务上——
  * 那个地址能换到实例凭证，`allow_http` 也不该放行它。
  */
-function assertNotMetadataHost(baseUrl: string, providerId: string): void {
+function assertNotMetadataHost(baseUrl: string, providerId: string, alias?: string): void {
   let hostname: string
   try {
     hostname = new URL(baseUrl).hostname
@@ -628,6 +1107,7 @@ function assertNotMetadataHost(baseUrl: string, providerId: string): void {
   if (isMetadataHost(hostname)) {
     throw new LLMError('bad_request', `供应商 ${providerId} 的接口地址指向云元数据服务，已拒绝`, {
       provider: providerId,
+      ...(alias ? { alias } : {}),
     })
   }
 }
