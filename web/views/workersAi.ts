@@ -180,7 +180,7 @@ function savedBindingRow(binding: WorkersAIBinding, rerender: () => void): HTMLE
   )
 }
 
-function presetModelRow(
+function enabledModelRow(
   model: WorkersAIModelInfo,
   kind: ModelKind,
   bound: WorkersAIBinding | undefined,
@@ -456,7 +456,10 @@ export function renderWorkersAI(container: HTMLElement, rerender: () => void): v
           h('h2', { text: 'Workers AI' }),
           data.ready ? badge('已就绪', 'ok') : badge('未就绪', 'warn'),
         ),
-        h('p', { class: 'hint', text: '将 Cloudflare Workers AI 模型一键接入 llm 统一别名，供 Agent 与其他插件直接调用。' }),
+        h('p', {
+          class: 'hint',
+          text: '这里只列出已在 Workers AI 插件页面启用的模型；如需添加更多 Cloudflare 官方模型，请先到 Workers AI 插件页启用并保存，再一键接入为 llm 统一别名。',
+        }),
       ),
       h('div', { class: 'actions' }, refreshBtn),
     ),
@@ -492,7 +495,7 @@ export function renderWorkersAI(container: HTMLElement, rerender: () => void): v
         (binding) => binding.kind === group.kind && (binding.target === model.alias || binding.target === model.modelId),
       )
       if (bound) matchedBindingAliases.add(bound.alias)
-      return presetModelRow(model, group.kind, bound, rerender)
+      return enabledModelRow(model, group.kind, bound, rerender)
     })
     container.append(
       h(
@@ -510,7 +513,14 @@ export function renderWorkersAI(container: HTMLElement, rerender: () => void): v
 
   if (renderedGroupCount === 0) {
     container.append(
-      h('div', { class: 'qb-card' }, h('p', { class: 'small muted', text: 'workers-ai 当前没有可接入的对话或多模态模型。' })),
+      h(
+        'div',
+        { class: 'qb-card' },
+        h('p', {
+          class: 'small muted',
+          text: '这里只列出已在 Workers AI 插件页面启用的模型；当前暂无可接入的对话或多模态模型，如需添加更多 Cloudflare 官方模型，请先到 Workers AI 插件页启用并保存，然后点击右上角「刷新状态」。',
+        }),
+      ),
     )
   }
 
@@ -527,7 +537,7 @@ export function renderWorkersAI(container: HTMLElement, rerender: () => void): v
             'div',
             {},
             h('h3', { text: `自定义 / 其他已接入绑定（${unmatchedBindings.length}）` }),
-            h('p', { class: 'hint', text: '通过自定义模型 ID 接入或未出现在当前预设列表中的别名。' }),
+            h('p', { class: 'hint', text: '通过自定义模型 ID 接入或当前未在 Workers AI 插件页启用的别名。' }),
           ),
         ),
         h('div', { class: 'wai-list' }, ...unmatchedBindings.map((binding) => savedBindingRow(binding, rerender))),

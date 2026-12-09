@@ -418,7 +418,7 @@ const tts = await llm.speak({ text: '你好，世界', voice: 'alloy', format: '
 本插件声明了 `depends: { 'workers-ai': 'optional' }`，不直接导入 `qflarebot-plugin-workers-ai` 源码，也不重复实现 Cloudflare `ctx.ai` 适配器：
 
 - **未安装或停用 `workers-ai` 时**：本插件运行完全正常，「模型服务」保持干净；「Workers AI」页签仅显示一行未连接提示。
-- **安装并启用 `workers-ai` 后**：可在「Workers AI」页签查看其全部可用模型，并一键接入为 `llm` 统一别名（存入 `config.workers_ai_models`，与外部别名全局唯一且可设为各类默认模型）。
+- **安装并启用 `workers-ai` 后**：可在「Workers AI」页签查看已在 Workers AI 插件页启用的模型，并一键接入为 `llm` 统一别名（存入 `config.workers_ai_models`，与外部别名全局唯一且可设为各类默认模型）；如需添加更多 Cloudflare 官方模型，请先到 Workers AI 插件页从实时官方目录启用并保存。
 - **流式兼容**：`llm.stream()` 命中 Workers AI 对话别名时，会自动调用 `workersAi.chat()` 并合成为 `reasoning_delta` / `text_delta` / `tool_call_delta` + `done` 事件序列，调用方无需特殊分支。
 - **视觉能力映射**：接入带 `vision` 能力的 Workers AI 对话模型时，会自动映射为 `llm` 的 `image` 能力，方便 Agent 等插件自动识别识图能力。
 - **错误归一化**：`WorkersAIError` 的全部错误码会自动映射为标准 `LLMErrorCode`（`unbound`/`disabled` → `config`，`unknown_model` → `unknown_model`，`bad_request`/`ssrf_blocked` → `bad_request`，`unsupported` → `unsupported`，`timeout` → `timeout`，`bad_response` → `bad_response`，`upstream` → `upstream`）。

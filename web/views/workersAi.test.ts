@@ -247,6 +247,8 @@ describe('Workers AI 标签页', () => {
 
     expect(root.textContent).toContain('未就绪')
     expect(root.textContent).toContain('未绑定')
+    expect(root.textContent).toContain('这里只列出已在 Workers AI 插件页面启用的模型')
+    expect(root.textContent).toContain('请先到 Workers AI 插件页启用并保存')
     expect(root.querySelector('.issue.warn')?.textContent).toContain('ctx.ai')
     expect(root.querySelector('details.advanced')).toBeNull()
   })
